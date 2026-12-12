@@ -17,6 +17,7 @@ import (
 // every accepted message.
 func interactiveChain(ctx context.Context, in io.Reader, out, errOut io.Writer, chain *conversationstenography.ConversationChain, state *persistedChainState, statePath, initialSender string, platformMode bool, stateKey []byte) error {
 	activeSender := initialSender
+	var sent sentBubbles
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 4096), 16*1024*1024)
 	if platformMode {
@@ -30,7 +31,9 @@ func interactiveChain(ctx context.Context, in io.Reader, out, errOut io.Writer, 
 		fmt.Fprintf(out, "  State file:    %s\n", statePath)
 		fmt.Fprintln(out)
 		fmt.Fprintln(out, "  HOW TO USE:")
-		fmt.Fprintln(out, "  • Type a message and press Enter → generates cover text to copy")
+		fmt.Fprintln(out, "  • Type a message and press Enter → generates cover text to send")
+		fmt.Fprintln(out, "    (long messages become a few chat bubbles; send each one)")
+		fmt.Fprintln(out, "  • /copy N → copy bubble N of your last message")
 		fmt.Fprintln(out, "  • /paste SENDER → paste a message you received from someone")
 		fmt.Fprintln(out, "  • /help → see all commands")
 		fmt.Fprintln(out, "  • /quit → save and exit")
@@ -55,7 +58,9 @@ func interactiveChain(ctx context.Context, in io.Reader, out, errOut io.Writer, 
   │                                                    │
   │  Messaging:                                        │
   │    Just type     Send a message (generates cover)  │
-  │    /paste NAME   Paste received message from NAME  │
+  │    /copy [N]     Copy bubble N (default: the next) │
+  │    /paste NAME   Paste received bubbles from NAME  │
+  │                  (/clip pastes the clipboard)      │
   │    /send         Multi-line message (end with /end)│
   │                                                    │
   │  Info:                                             │
@@ -70,7 +75,9 @@ func interactiveChain(ctx context.Context, in io.Reader, out, errOut io.Writer, 
 			} else {
 				fmt.Fprintln(out, `Commands:
   /as NAME          switch the local sender
-  /paste NAME       paste a raw messaging-app carrier; finish with /end
+  /paste NAME       paste a raw messaging-app carrier, one bubble per line
+                    (/clip inserts the clipboard); finish with /end
+  /copy [N]         copy bubble N of the last sent carrier (default: the next)
   /send             type a multiline plaintext; finish with /end
   /receive JSON     accept a one-line record from another participant
   /show             print from|decrypted|encrypted history
@@ -87,6 +94,8 @@ Any other line is encrypted and sent as the active participant.`)
 			}
 			activeSender = name
 			fmt.Fprintf(out, "Now sending as %s.\n", activeSender)
+		case line == "/copy" || strings.HasPrefix(line, "/copy "):
+			sent.copy(out, errOut, strings.TrimSpace(strings.TrimPrefix(line, "/copy")))
 		case line == "/show":
 			if err := showChainState(out, *state, "table"); err != nil {
 				return err
@@ -110,10 +119,10 @@ Any other line is encrypted and sent as the active participant.`)
 				continue
 			}
 			fmt.Fprintln(out)
-			fmt.Fprintf(out, "  Paste the exact message received from %s below.\n", sender)
-			fmt.Fprintln(out, "  Then type /end on a new line when done:")
+			fmt.Fprintf(out, "  Paste the message received from %s below, one bubble per line,\n", sender)
+			fmt.Fprintln(out, "  or type /clip to paste from the clipboard. Type /end when done:")
 			fmt.Fprintln(out)
-			carrier, ok := readInteractiveBlock(scanner)
+			carrier, ok := readCarrierBlock(scanner, errOut)
 			if !ok {
 				return scanner.Err()
 			}
@@ -134,7 +143,7 @@ Any other line is encrypted and sent as the active participant.`)
 			if !ok {
 				return scanner.Err()
 			}
-			if err := interactiveSend(ctx, out, errOut, chain, state, statePath, activeSender, plaintext, platformMode, stateKey); err != nil {
+			if err := interactiveSend(ctx, out, errOut, chain, state, statePath, activeSender, plaintext, platformMode, stateKey, &sent); err != nil {
 				return err
 			}
 		case strings.HasPrefix(line, "/receive "):
@@ -166,7 +175,7 @@ Any other line is encrypted and sent as the active participant.`)
 		case strings.HasPrefix(line, "/"):
 			fmt.Fprintln(errOut, "  Unknown command. Type /help to see available commands.")
 		default:
-			if err := interactiveSend(ctx, out, errOut, chain, state, statePath, activeSender, line, platformMode, stateKey); err != nil {
+			if err := interactiveSend(ctx, out, errOut, chain, state, statePath, activeSender, line, platformMode, stateKey, &sent); err != nil {
 				return err
 			}
 		}
@@ -184,7 +193,65 @@ func readInteractiveBlock(scanner *bufio.Scanner) (string, bool) {
 	return "", false
 }
 
-func interactiveSend(ctx context.Context, out, errOut io.Writer, chain *conversationstenography.ConversationChain, state *persistedChainState, statePath, sender, plaintext string, platformMode bool, stateKey []byte) error {
+// readCarrierBlock reads a pasted carrier up to /end. A /clip line inserts
+// the clipboard contents.
+func readCarrierBlock(scanner *bufio.Scanner, errOut io.Writer) (string, bool) {
+	var lines []string
+	for scanner.Scan() {
+		switch line := scanner.Text(); line {
+		case "/end":
+			return strings.Join(lines, "\n"), true
+		case "/clip":
+			text, err := readClipboard()
+			if err != nil {
+				fmt.Fprintln(errOut, "  ⚠ Could not read the clipboard:", err)
+				continue
+			}
+			lines = append(lines, text)
+		default:
+			lines = append(lines, line)
+		}
+	}
+	return "", false
+}
+
+// sentBubbles remembers the bubbles of the last sent carrier for /copy.
+type sentBubbles struct {
+	bubbles []string
+	next    int // index of the bubble /copy copies by default
+}
+
+func (s *sentBubbles) copy(out, errOut io.Writer, argument string) {
+	if len(s.bubbles) == 0 {
+		fmt.Fprintln(errOut, "  ⚠ Nothing to copy yet: send a message first.")
+		return
+	}
+	index := s.next
+	if argument != "" {
+		var number int
+		if _, err := fmt.Sscanf(argument, "%d", &number); err != nil || number < 1 || number > len(s.bubbles) {
+			fmt.Fprintf(errOut, "  ⚠ Choose a bubble from 1 to %d.\n", len(s.bubbles))
+			return
+		}
+		index = number - 1
+	}
+	if index >= len(s.bubbles) {
+		fmt.Fprintln(errOut, "  ⚠ All bubbles were copied. Use /copy N to copy one again.")
+		return
+	}
+	if err := writeClipboard(s.bubbles[index]); err != nil {
+		fmt.Fprintln(errOut, "  ⚠ Could not copy:", err)
+		return
+	}
+	s.next = index + 1
+	fmt.Fprintf(out, "  📋 Copied bubble %d of %d.", index+1, len(s.bubbles))
+	if s.next < len(s.bubbles) {
+		fmt.Fprintf(out, " After sending it, /copy copies bubble %d.", s.next+1)
+	}
+	fmt.Fprintln(out)
+}
+
+func interactiveSend(ctx context.Context, out, errOut io.Writer, chain *conversationstenography.ConversationChain, state *persistedChainState, statePath, sender, plaintext string, platformMode bool, stateKey []byte, sent *sentBubbles) error {
 	if plaintext == "" {
 		fmt.Fprintln(errOut, "  Message cannot be empty.")
 		return nil
@@ -201,13 +268,21 @@ func interactiveSend(ctx context.Context, out, errOut io.Writer, chain *conversa
 	if err := saveChainState(statePath, *state, stateKey); err != nil {
 		return err
 	}
+	*sent = sentBubbles{bubbles: conversationstenography.SplitCarrierBubbles(record.Encrypted)}
 	if platformMode {
 		fmt.Fprintln(out)
-		fmt.Fprintln(out, "  ┌─── COPY THIS into your messaging app ───┐")
+		if len(sent.bubbles) == 1 {
+			fmt.Fprintln(out, "  ┌─── SEND THIS in your messaging app ───┐")
+		} else {
+			fmt.Fprintf(out, "  ┌─── SEND THESE %d MESSAGES in order ───┐\n", len(sent.bubbles))
+		}
 		fmt.Fprintln(out)
-		fmt.Fprintf(out, "  %s\n", record.Encrypted)
+		for i, bubble := range sent.bubbles {
+			fmt.Fprintf(out, "  [%d] %s\n", i+1, bubble)
+		}
 		fmt.Fprintln(out)
 		fmt.Fprintln(out, "  └─── END — send as "+sender+" ───────────────┘")
+		sent.copy(out, errOut, "")
 		fmt.Fprintln(out)
 	} else {
 		fmt.Fprintf(out, "%s\nsent[%d] %s\nrecord> ", record.Encrypted, record.Index, record.From)

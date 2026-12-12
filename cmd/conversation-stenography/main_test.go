@@ -257,6 +257,7 @@ func TestSimulateConversationRoundTripAndAlternates(t *testing.T) {
 	}
 	text := out.String()
 	for _, want := range []string{
+		"💬 ",
 		"Bob decoded: hello bob",
 		"Alice decoded: hello alice",
 		"Alice → Bob: hello bob",

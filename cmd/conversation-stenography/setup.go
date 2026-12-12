@@ -265,8 +265,11 @@ func runSetupWizard(in io.Reader, out, errOut io.Writer) error {
 
 	// --- Build config ---
 	topN := 256
+	// GPT-2 reads at most 1,024 tokens, and its carriers are long.
+	historyMessages := 6
 	if chosen.Runtime == "transformers" {
 		topN = 8
+		historyMessages = 3
 	}
 
 	cfg := localGenerativeConfig{
@@ -288,6 +291,9 @@ func runSetupWizard(in io.Reader, out, errOut io.Writer) error {
 		SemanticJudge:     false,
 		SemanticThreshold: -6.0,
 		LengthBias:        0.1,
+		MaxQuestions:      2,
+		MaxBubbleChars:    320,
+		HistoryMessages:   historyMessages,
 		Secure:            true,
 		Conversation:      "default-chat",
 		Direction:         "sender-to-receiver",

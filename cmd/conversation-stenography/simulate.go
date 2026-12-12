@@ -73,13 +73,7 @@ func runSimulation(args []string, in io.Reader, out, errOut io.Writer) error {
 	}
 	defer model.Close()
 
-	cfg := conversationstenography.GenerativeConfig{
-		Prompt: local.Prompt, TopN: local.TopN, Coding: local.Coding,
-		Temperature: local.Temperature, FinishTokens: local.FinishTokens, ChainSystem: local.ChainSystem,
-		StrictStyle: local.StrictStyle, CandidatePool: local.CandidatePool, RefreshSentences: local.RefreshSentences,
-		CarrierTrials: local.CarrierTrials, NaturalnessSlack: local.NaturalnessSlack, SemanticJudge: local.SemanticJudge,
-		SemanticThreshold: local.SemanticThreshold, LengthBias: local.LengthBias,
-	}
+	cfg := chainConfig(local)
 	first, err := conversationstenography.NewConversationChain(model, key, *conversation, cfg)
 	if err != nil {
 		return err
@@ -157,7 +151,10 @@ func simulateConversation(ctx context.Context, in io.Reader, out, errOut io.Writ
 
 		fmt.Fprintln(out)
 		fmt.Fprintln(out, "  Cover text (what the messaging app would see):")
-		fmt.Fprintf(out, "  %s\n\n", record.Encrypted)
+		for _, bubble := range conversationstenography.SplitCarrierBubbles(record.Encrypted) {
+			fmt.Fprintf(out, "  💬 %s\n", bubble)
+		}
+		fmt.Fprintln(out)
 		fmt.Fprintf(out, "  %s decoded: %s\n\n", otherName, decoded)
 		history = append(history, fmt.Sprintf("%s → %s: %s", activeName, otherName, plaintext))
 		activeName, otherName = otherName, activeName

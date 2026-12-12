@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	conversationstenography "conversationstenography"
 )
 
 // localGenerativeConfig mirrors conversation-stenography.local.json, the optional local
@@ -33,6 +35,26 @@ type localGenerativeConfig struct {
 	SemanticJudge     bool    `json:"semantic_judge"`
 	SemanticThreshold float64 `json:"semantic_threshold"`
 	LengthBias        float64 `json:"length_bias"`
+	// MaxQuestions caps question marks per carrier (0 means 2, negative
+	// lifts the cap). MaxBubbleChars splits long carriers into chat bubbles
+	// of about this many characters (0 means 320). HistoryMessages is how
+	// many earlier messages the model sees (0 means 6, negative means all).
+	MaxQuestions    int `json:"max_questions,omitempty"`
+	MaxBubbleChars  int `json:"max_bubble_chars,omitempty"`
+	HistoryMessages int `json:"history_messages,omitempty"`
+}
+
+// chainConfig is the conversation chain configuration a local config file
+// describes. Both peers need the same values.
+func chainConfig(local localGenerativeConfig) conversationstenography.GenerativeConfig {
+	return conversationstenography.GenerativeConfig{
+		Prompt: local.Prompt, TopN: local.TopN, Coding: local.Coding,
+		Temperature: local.Temperature, FinishTokens: local.FinishTokens, ChainSystem: local.ChainSystem,
+		StrictStyle: local.StrictStyle, CandidatePool: local.CandidatePool, RefreshSentences: local.RefreshSentences,
+		CarrierTrials: local.CarrierTrials, NaturalnessSlack: local.NaturalnessSlack, SemanticJudge: local.SemanticJudge,
+		SemanticThreshold: local.SemanticThreshold, LengthBias: local.LengthBias,
+		MaxQuestions: local.MaxQuestions, MaxBubbleChars: local.MaxBubbleChars, HistoryMessages: local.HistoryMessages,
+	}
 }
 
 func loadLocalGenerativeConfig(path string) (localGenerativeConfig, error) {

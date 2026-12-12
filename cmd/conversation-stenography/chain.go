@@ -113,12 +113,7 @@ func runChain(mode string, args []string, in io.Reader, out, errOut io.Writer) e
 		return err
 	}
 	defer model.Close()
-	cfg := conversationstenography.GenerativeConfig{Prompt: local.Prompt, TopN: local.TopN, Coding: local.Coding,
-		Temperature: local.Temperature, FinishTokens: local.FinishTokens, ChainSystem: local.ChainSystem,
-		StrictStyle: local.StrictStyle, CandidatePool: local.CandidatePool, RefreshSentences: local.RefreshSentences,
-		CarrierTrials: local.CarrierTrials, NaturalnessSlack: local.NaturalnessSlack, SemanticJudge: local.SemanticJudge,
-		SemanticThreshold: local.SemanticThreshold, LengthBias: local.LengthBias}
-	chain, err := conversationstenography.NewConversationChain(model, key, state.Conversation, cfg)
+	chain, err := conversationstenography.NewConversationChain(model, key, state.Conversation, chainConfig(local))
 	if err != nil {
 		return err
 	}
