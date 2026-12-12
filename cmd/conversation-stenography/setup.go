@@ -1,9 +1,9 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +16,7 @@ import (
 
 // modelChoice describes a pre-configured model the user can pick from.
 type modelChoice struct {
+	ID          string // short name for "setup -model"
 	Name        string // display name
 	HuggingFace string // HF repo
 	Runtime     string // "mlx" or "transformers"
@@ -26,6 +27,7 @@ type modelChoice struct {
 
 var modelCatalog = []modelChoice{
 	{
+		ID:          "llama-3b",
 		Name:        "Llama 3.2 3B Instruct (MLX, 4-bit) — recommended for Apple Silicon",
 		HuggingFace: "mlx-community/Llama-3.2-3B-Instruct-4bit",
 		Runtime:     "mlx",
@@ -34,14 +36,16 @@ var modelCatalog = []modelChoice{
 		Packages:    "mlx-lm huggingface-hub",
 	},
 	{
+		ID:          "llama-1b",
 		Name:        "Llama 3.2 1B Instruct (MLX, 4-bit) — lightweight for Apple Silicon",
 		HuggingFace: "mlx-community/Llama-3.2-1B-Instruct-4bit",
 		Runtime:     "mlx",
-		Description: "Tiny, very fast. ~1 GB. Slightly lower quality but runs anywhere.",
+		Description: "Tiny, very fast. ~1 GB. Slightly lower quality.",
 		MacOnly:     true,
 		Packages:    "mlx-lm huggingface-hub",
 	},
 	{
+		ID:          "llama-8b",
 		Name:        "Llama 3.1 8B Instruct (MLX, 4-bit) — best quality for Apple Silicon",
 		HuggingFace: "mlx-community/Meta-Llama-3.1-8B-Instruct-4bit",
 		Runtime:     "mlx",
@@ -50,6 +54,7 @@ var modelCatalog = []modelChoice{
 		Packages:    "mlx-lm huggingface-hub",
 	},
 	{
+		ID:          "gpt2",
 		Name:        "GPT-2 (Transformers) — works everywhere, no GPU needed",
 		HuggingFace: "openai-community/gpt2",
 		Runtime:     "transformers",
@@ -58,6 +63,7 @@ var modelCatalog = []modelChoice{
 		Packages:    "torch transformers huggingface-hub",
 	},
 	{
+		ID:          "gpt2-medium",
 		Name:        "GPT-2 Medium (Transformers) — better quality, still CPU-friendly",
 		HuggingFace: "openai-community/gpt2-medium",
 		Runtime:     "transformers",
@@ -83,161 +89,163 @@ func defaultChainSystemForModel(m modelChoice) string {
 	return ""
 }
 
-func runSetupWizard(in io.Reader, out, errOut io.Writer) error {
-	scanner := bufio.NewScanner(in)
+// modelsForThisMachine lists the models that run here; MLX needs Apple Silicon.
+func modelsForThisMachine() []modelChoice {
+	appleSilicon := runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
+	var available []modelChoice
+	for _, m := range modelCatalog {
+		if !m.MacOnly || appleSilicon {
+			available = append(available, m)
+		}
+	}
+	return available
+}
+
+func modelIDs() string {
+	ids := make([]string, len(modelCatalog))
+	for i, m := range modelCatalog {
+		ids[i] = m.ID
+	}
+	return strings.Join(ids, ", ")
+}
+
+// findModel resolves "setup -model": a number from the wizard's list, a short
+// name or a Hugging Face repository.
+func findModel(available []modelChoice, choice string) (modelChoice, error) {
+	if n, err := strconv.Atoi(choice); err == nil {
+		if n >= 1 && n <= len(available) {
+			return available[n-1], nil
+		}
+		return modelChoice{}, fmt.Errorf("choose a model from 1 to %d", len(available))
+	}
+	for _, m := range modelCatalog {
+		if strings.EqualFold(choice, m.ID) || strings.EqualFold(choice, m.HuggingFace) {
+			for _, here := range available {
+				if here.ID == m.ID {
+					return m, nil
+				}
+			}
+			return modelChoice{}, fmt.Errorf("%s needs a Mac with Apple Silicon; on this machine choose one of: %s", m.ID, availableIDs(available))
+		}
+	}
+	return modelChoice{}, fmt.Errorf("unknown model %q; choose one of: %s", choice, availableIDs(available))
+}
+
+func availableIDs(available []modelChoice) string {
+	ids := make([]string, len(available))
+	for i, m := range available {
+		ids[i] = m.ID
+	}
+	return strings.Join(ids, ", ")
+}
+
+// commandName is how to run this program again: its bare name when that is on
+// the PATH, otherwise the path it was started with.
+func commandName() string {
+	name := filepath.Base(os.Args[0])
+	if _, err := exec.LookPath(name); err == nil {
+		return name
+	}
+	return os.Args[0]
+}
+
+func runSetupWizard(args []string, in io.Reader, out, errOut io.Writer) error {
+	flags := flag.NewFlagSet("setup", flag.ContinueOnError)
+	flags.SetOutput(errOut)
+	modelFlag := flags.String("model", "", "model to install: "+modelIDs()+" (or its number in the list)")
+	pythonFlag := flags.String("python", "", "Python 3.9+ to build the environment from (default: found automatically)")
+	yes := flags.Bool("yes", false, "use the defaults and install without asking")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("setup does not accept positional arguments")
+	}
+	ask := newPrompter(in, out)
 
 	fmt.Fprintln(out, "  ┌─────────────────────────────────────┐")
 	fmt.Fprintln(out, "  │          ⚙️  Setup Wizard            │")
 	fmt.Fprintln(out, "  └─────────────────────────────────────┘")
 	fmt.Fprintln(out)
 
-	// --- Step 1: Python path ---
-	fmt.Fprintln(out, "  Step 1/3: Python interpreter")
-	fmt.Fprintln(out, "  Conversation Stenography uses a local AI model to generate cover text.")
-	fmt.Fprintln(out, "  It needs Python with either 'mlx-lm' (Apple Silicon)")
-	fmt.Fprintln(out, "  or 'torch + transformers' (any system).")
-	fmt.Fprintln(out)
-
-	pythonPath := ""
-	candidates := detectAllPythons()
-	if len(candidates) > 0 {
-		fmt.Fprintln(out, "  Found Python installations:")
+	// --- Step 1: Choose model ---
+	available := modelsForThisMachine()
+	var chosen modelChoice
+	if *modelFlag != "" || *yes {
+		var err error
+		if chosen, err = findModel(available, defaultString(*modelFlag, "1")); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintln(out, "  Step 1/3: Choose a language model")
+		fmt.Fprintln(out, "  The model writes the innocent-looking text that hides your")
+		fmt.Fprintln(out, "  messages. You and your friend must pick the same one.")
 		fmt.Fprintln(out)
-		for i, c := range candidates {
+		for i, m := range available {
 			marker := "  "
 			if i == 0 {
 				marker = "→ "
 			}
-			fmt.Fprintf(out, "  %s[%d] %s\n", marker, i+1, c.path)
-			if len(c.available) > 0 {
-				fmt.Fprintf(out, "       ✅ Has: %s\n", strings.Join(c.available, ", "))
+			fmt.Fprintf(out, "  %s[%d] %s\n", marker, i+1, m.Name)
+			fmt.Fprintf(out, "       %s\n\n", m.Description)
+		}
+		for {
+			answer, err := ask.line(fmt.Sprintf("  Pick a model [1-%d]", len(available)), "1")
+			if err != nil {
+				return err
 			}
-			if len(c.missing) > 0 {
-				fmt.Fprintf(out, "       ❌ Missing: %s\n", strings.Join(c.missing, ", "))
+			if chosen, err = findModel(available, answer); err == nil {
+				break
 			}
-			fmt.Fprintln(out)
-		}
-		fmt.Fprintf(out, "  Pick one [1-%d, default 1], or type a path: ", len(candidates))
-		if scanner.Scan() {
-			text := strings.TrimSpace(scanner.Text())
-			if text == "" || text == "1" {
-				pythonPath = candidates[0].path
-			} else if n, err := strconv.Atoi(text); err == nil && n >= 1 && n <= len(candidates) {
-				pythonPath = candidates[n-1].path
-			} else if text != "" {
-				pythonPath = text
-			}
-		}
-		if pythonPath == "" {
-			pythonPath = candidates[0].path
-		}
-	} else {
-		fmt.Fprintln(out, "  Could not find Python automatically.")
-		fmt.Fprint(out, "  Enter path to your Python interpreter: ")
-		if !scanner.Scan() {
-			return scanner.Err()
-		}
-		pythonPath = strings.TrimSpace(scanner.Text())
-		if pythonPath == "" {
-			pythonPath = "python3"
+			fmt.Fprintln(errOut, "  ⚠", err)
 		}
 	}
-	if err := validatePython(pythonPath); err != nil {
+	fmt.Fprintf(out, "\n  Model: %s\n\n", chosen.Name)
+
+	// --- Step 2: Python environment ---
+	fmt.Fprintln(out, "  Step 2/3: Python environment")
+	pythonPath, err := pythonEnvironment(*pythonFlag, out, errOut)
+	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "\n  Using: %s\n\n", pythonPath)
-
-	// --- Step 2: Choose model ---
-	fmt.Fprintln(out, "  Step 2/3: Choose a language model")
-	fmt.Fprintln(out, "  The model generates innocent-looking cover text that")
-	fmt.Fprintln(out, "  hides your encrypted messages. Pick one to download:")
-	fmt.Fprintln(out)
-
-	isAppleSilicon := runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
-	var available []modelChoice
-	for _, m := range modelCatalog {
-		if m.MacOnly && !isAppleSilicon {
-			continue
+	if missing := checkMissingPackages(pythonPath, chosen); len(missing) > 0 {
+		fmt.Fprintf(out, "  The model needs these Python packages: %s\n", strings.Join(missing, ", "))
+		if chosen.Runtime == "transformers" {
+			fmt.Fprintln(out, "  (PyTorch alone is a download of several hundred MB.)")
 		}
-		available = append(available, m)
-	}
-	for i, m := range available {
-		marker := "  "
-		if i == 0 {
-			marker = "→ "
-		}
-		fmt.Fprintf(out, "  %s[%d] %s\n", marker, i+1, m.Name)
-		fmt.Fprintf(out, "       %s\n\n", m.Description)
-	}
-	fmt.Fprintf(out, "  Pick a model [1-%d, default 1]: ", len(available))
-	choiceIdx := 0
-	if scanner.Scan() {
-		text := strings.TrimSpace(scanner.Text())
-		if text != "" {
-			n, err := strconv.Atoi(text)
-			if err != nil || n < 1 || n > len(available) {
-				fmt.Fprintln(errOut, "  Invalid choice, using default (1).")
-			} else {
-				choiceIdx = n - 1
+		install := *yes
+		if !install {
+			if install, err = ask.confirm(fmt.Sprintf("  Install them into %s?", pythonPath)); err != nil {
+				return err
 			}
 		}
-	}
-	chosen := available[choiceIdx]
-	fmt.Fprintf(out, "\n  Selected: %s\n", chosen.Name)
-	fmt.Fprintf(out, "  Runtime:  %s\n\n", chosen.Runtime)
-
-	// --- Step 2.5: Check & install required packages ---
-	missing := checkMissingPackages(pythonPath, chosen)
-	if len(missing) > 0 {
-		fmt.Fprintf(out, "  Your Python is missing required packages: %s\n\n", strings.Join(missing, ", "))
-		fmt.Fprintln(out, "  Install them now?")
-		fmt.Fprintln(out, "  If this is a system Python, Conversation Stenography will create an isolated")
-		fmt.Fprintln(out, "  .conversation-stenography-venv so it does not modify your global packages.")
-		fmt.Fprintln(out)
-		fmt.Fprint(out, "  Install? [Y/n]: ")
-
-		doInstall := true
-		if scanner.Scan() {
-			answer := strings.TrimSpace(strings.ToLower(scanner.Text()))
-			if answer == "n" || answer == "no" {
-				doInstall = false
-			}
-		}
-
-		if doInstall {
+		if !install {
 			fmt.Fprintln(out)
-			fmt.Fprintln(out, "  📦 Installing packages...")
-			fmt.Fprintln(out)
-			var err error
-			pythonPath, err = preparePythonEnvironment(pythonPath, out, errOut)
-			if err != nil {
-				return fmt.Errorf("prepare Python environment: %w", err)
-			}
-			if err := installPackages(pythonPath, missing, out, errOut); err != nil {
-				fmt.Fprintf(errOut, "\n  ⚠ Installation failed: %v\n\n", err)
-				fmt.Fprintln(out, "  You can install manually:")
-				fmt.Fprintf(out, "    %s -m pip install %s\n\n", pythonPath, strings.Join(missing, " "))
-				fmt.Fprintln(out, "  Then re-run: ./conversation-stenography setup")
-				return fmt.Errorf("package installation failed: %w", err)
-			}
-			if stillMissing := checkMissingPackages(pythonPath, chosen); len(stillMissing) > 0 {
-				return fmt.Errorf("installation finished but packages still cannot be imported: %s", strings.Join(stillMissing, ", "))
-			}
-			fmt.Fprintln(out, "  ✅ Packages installed successfully!")
-			fmt.Fprintln(out)
-		} else {
-			fmt.Fprintln(out)
-			fmt.Fprintln(out, "  You'll need to install them manually before Conversation Stenography can work:")
-			fmt.Fprintf(out, "    %s -m pip install %s\n\n", pythonPath, strings.Join(missing, " "))
-			fmt.Fprintln(out, "  Then re-run: ./conversation-stenography setup")
+			fmt.Fprintln(out, "  Install them yourself, then run setup again:")
+			fmt.Fprintf(out, "    %s -m pip install %s\n", pythonPath, strings.Join(missing, " "))
 			return fmt.Errorf("required packages not installed: %s", strings.Join(missing, ", "))
 		}
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "  📦 Installing packages...")
+		fmt.Fprintln(out)
+		if err := installPackages(pythonPath, missing, out, errOut); err != nil {
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "  You can install them yourself, then run setup again:")
+			fmt.Fprintf(out, "    %s -m pip install %s\n", pythonPath, strings.Join(missing, " "))
+			return fmt.Errorf("package installation failed: %w", err)
+		}
+		if stillMissing := checkMissingPackages(pythonPath, chosen); len(stillMissing) > 0 {
+			return fmt.Errorf("installation finished but packages still cannot be imported: %s", strings.Join(stillMissing, ", "))
+		}
+		fmt.Fprintln(out, "  ✅ Packages installed.")
+	} else {
+		fmt.Fprintln(out, "  ✅ Required packages are installed.")
 	}
+	fmt.Fprintln(out)
 
 	// --- Step 3: Download ---
 	fmt.Fprintln(out, "  Step 3/3: Download the model")
-	fmt.Fprintf(out, "  Downloading %s...\n", chosen.HuggingFace)
-	fmt.Fprintln(out, "  (This may take a few minutes on first run.)")
+	fmt.Fprintf(out, "  Downloading %s (already downloaded files are reused)...\n", chosen.HuggingFace)
 	fmt.Fprintln(out)
 
 	modelPath, revision, err := downloadModel(pythonPath, chosen, out)
@@ -245,17 +253,17 @@ func runSetupWizard(in io.Reader, out, errOut io.Writer) error {
 		fmt.Fprintln(errOut)
 		fmt.Fprintln(errOut, "  ⚠ Model download failed:", err)
 		fmt.Fprintln(errOut)
-		fmt.Fprintln(errOut, "  You can download it manually:")
-		fmt.Fprintf(errOut, "    hf download %s\n\n", chosen.HuggingFace)
-
-		// Ask for manual path
-		fmt.Fprint(out, "  Enter local model path (or press Enter to retry later): ")
-		if !scanner.Scan() {
+		if *yes {
 			return fmt.Errorf("model download failed: %w", err)
 		}
-		modelPath = strings.TrimSpace(scanner.Text())
+		fmt.Fprintln(errOut, "  Check your internet connection and run setup again, or download it")
+		fmt.Fprintf(errOut, "  yourself (hf download %s) and give its folder below.\n\n", chosen.HuggingFace)
+		modelPath, err = ask.line("  Local model folder (Enter to stop)", "")
+		if err != nil {
+			return err
+		}
 		if modelPath == "" {
-			return fmt.Errorf("model download failed: %w", err)
+			return errors.New("model download failed; run setup again when you are online")
 		}
 		if pathErr := validateModelPath(modelPath); pathErr != nil {
 			return fmt.Errorf("invalid local model path: %w", pathErr)
@@ -299,36 +307,36 @@ func runSetupWizard(in io.Reader, out, errOut io.Writer) error {
 		Direction:         "sender-to-receiver",
 	}
 
-	configPath := resolveSupportFile("conversation-stenography.local.json")
-	if err := saveLocalGenerativeConfig(configPath, cfg); err != nil {
+	path := configPath()
+	if err := saveLocalGenerativeConfig(path, cfg); err != nil {
+		return err
+	}
+	// The backends are written now so the first chat does not fail on them.
+	if _, err := backendScript(chosen.Runtime); err != nil {
 		return err
 	}
 
+	command := commandName()
+	fmt.Fprintln(out)
 	fmt.Fprintln(out, "  ┌─────────────────────────────────────┐")
 	fmt.Fprintln(out, "  │          ✅  Setup complete!         │")
 	fmt.Fprintln(out, "  └─────────────────────────────────────┘")
 	fmt.Fprintln(out)
-	fmt.Fprintf(out, "  Config saved to: %s\n", configPath)
-	fmt.Fprintln(out, "  Model: "+chosen.Name)
+	fmt.Fprintf(out, "  Model:       %s\n", chosen.Name)
+	fmt.Fprintf(out, "  Settings:    %s\n", path)
+	fmt.Fprintf(out, "  Setup code:  %s\n", setupCode(cfg))
 	fmt.Fprintln(out)
-	fmt.Fprintln(out, "  To start chatting, just run:")
-	fmt.Fprintln(out, "    ./conversation-stenography")
+	fmt.Fprintln(out, "  Your friend needs the same setup. They run:")
+	fmt.Fprintf(out, "    conversation-stenography setup -model %s\n", chosen.ID)
+	fmt.Fprintln(out, "  and should see the same setup code. If the codes differ, you")
+	fmt.Fprintln(out, "  won't be able to read each other's messages.")
 	fmt.Fprintln(out)
-	fmt.Fprintln(out, "  To test both sides on this device:")
-	fmt.Fprintln(out, "    ./conversation-stenography simulate")
-	fmt.Fprintln(out)
-	fmt.Fprintln(out, "  Or to re-run setup:")
-	fmt.Fprintln(out, "    ./conversation-stenography setup")
+	fmt.Fprintln(out, "  Next:")
+	fmt.Fprintf(out, "    %s simulate   try both sides on this device\n", command)
+	fmt.Fprintf(out, "    %s            start a conversation\n", command)
 	fmt.Fprintln(out)
 
 	return nil
-}
-
-// pythonCandidate holds a discovered Python with its package availability.
-type pythonCandidate struct {
-	path      string
-	available []string // packages that are importable
-	missing   []string // packages that are not importable
 }
 
 func validatePython(python string) error {
@@ -344,78 +352,84 @@ func validatePython(python string) error {
 	return nil
 }
 
-// detectAllPythons finds Python interpreters and checks which ML packages they have.
-func detectAllPythons() []pythonCandidate {
-	// Collect unique python paths — use absolute paths for dedup but do NOT
-	// resolve symlinks because venv pythons are symlinks to the system binary
-	// yet have completely different package search paths.
-	seen := map[string]bool{}
-	var paths []string
+// pythonCandidates are tried in order when setup looks for Python. Versions
+// that PyTorch and MLX publish packages for come first.
+var pythonCandidates = []string{"python3.12", "python3.11", "python3.13", "python3.10", "python3", "python3.9", "python"}
 
-	addPath := func(p string) {
-		abs, err := filepath.Abs(p)
+// findPython returns the first Python 3.9+ on the PATH.
+func findPython() (string, error) {
+	for _, name := range pythonCandidates {
+		path, err := exec.LookPath(name)
 		if err != nil {
-			abs = p
+			continue
 		}
-		if seen[abs] {
-			return
-		}
-		seen[abs] = true
-		paths = append(paths, abs)
-	}
-
-	// 1. System python
-	for _, name := range []string{"python3", "python"} {
-		if p, err := exec.LookPath(name); err == nil {
-			addPath(p)
+		if validatePython(path) == nil {
+			return path, nil
 		}
 	}
-
-	// 2. Common venv locations relative to current directory and home
-	cwd, _ := os.Getwd()
-	home, _ := os.UserHomeDir()
-	searchDirs := []string{cwd}
-	if home != "" {
-		searchDirs = append(searchDirs, home)
+	hint := "install it from https://www.python.org/downloads/"
+	if runtime.GOOS == "darwin" {
+		hint = "install it with 'brew install python@3.12' or from https://www.python.org/downloads/"
 	}
-	// Also check parent of cwd and siblings (common project layouts)
-	if parent := filepath.Dir(cwd); parent != cwd {
-		searchDirs = append(searchDirs, parent)
-		if entries, err := os.ReadDir(parent); err == nil {
-			for _, e := range entries {
-				if e.IsDir() {
-					searchDirs = append(searchDirs, filepath.Join(parent, e.Name()))
-				}
-			}
+	return "", fmt.Errorf("no Python 3.9 or newer was found: %s, then run setup again (or pass -python PATH)", hint)
+}
+
+func inVirtualEnvironment(python string) bool {
+	output, err := exec.Command(python, "-c", "import sys; print(int(sys.prefix != sys.base_prefix))").Output()
+	return err == nil && strings.TrimSpace(string(output)) == "1"
+}
+
+// pythonEnvironment returns the interpreter that runs the model. Setup keeps
+// its own virtual environment in the data directory, so it never changes the
+// system's packages or another project's. A -python that is already a
+// virtual environment is used as it is; any other Python only creates the
+// tool's environment.
+func pythonEnvironment(requested string, out, errOut io.Writer) (string, error) {
+	base, err := dataDir()
+	if err != nil {
+		return "", err
+	}
+	venvDir := filepath.Join(base, "venv")
+	venvPython := filepath.Join(venvDir, "bin", "python")
+	if runtime.GOOS == "windows" {
+		venvPython = filepath.Join(venvDir, "Scripts", "python.exe")
+	}
+
+	if requested != "" {
+		if err := validatePython(requested); err != nil {
+			return "", err
+		}
+		if inVirtualEnvironment(requested) {
+			fmt.Fprintf(out, "  Using %s\n", requested)
+			return requested, nil
+		}
+	} else if validatePython(venvPython) == nil {
+		fmt.Fprintf(out, "  Using the environment at %s\n", venvDir)
+		return venvPython, nil
+	}
+
+	interpreter := requested
+	if interpreter == "" {
+		if interpreter, err = findPython(); err != nil {
+			return "", err
 		}
 	}
-
-	venvNames := []string{"venv", ".venv", "env", ".env"}
-	for _, dir := range searchDirs {
-		for _, vname := range venvNames {
-			p := filepath.Join(dir, vname, "bin", "python")
-			if _, err := os.Stat(p); err == nil {
-				addPath(p)
-			}
-		}
+	fmt.Fprintf(out, "  Creating a private Python environment at %s\n", venvDir)
+	fmt.Fprintf(out, "  (from %s)...\n", interpreter)
+	if err := os.MkdirAll(base, 0700); err != nil {
+		return "", fmt.Errorf("create %s: %w", base, err)
 	}
-
-	// 3. Probe each Python for packages
-	packagesToCheck := []string{"mlx_lm", "torch", "transformers", "huggingface_hub"}
-	var results []pythonCandidate
-	for _, p := range paths {
-		avail, miss := probePackages(p, packagesToCheck)
-		results = append(results, pythonCandidate{path: p, available: avail, missing: miss})
+	// --clear replaces an environment whose Python was removed or upgraded.
+	create := exec.Command(interpreter, "-m", "venv", "--clear", venvDir)
+	create.Stdout = out
+	create.Stderr = errOut
+	if err := create.Run(); err != nil {
+		return "", fmt.Errorf("create virtual environment (on Debian or Ubuntu, install the python3-venv package first): %w", err)
 	}
-
-	// Sort: pythons with more available packages first
-	for i := 1; i < len(results); i++ {
-		for j := i; j > 0 && len(results[j].available) > len(results[j-1].available); j-- {
-			results[j], results[j-1] = results[j-1], results[j]
-		}
+	if err := validatePython(venvPython); err != nil {
+		return "", fmt.Errorf("the new environment at %s does not work: %w", venvDir, err)
 	}
-
-	return results
+	return venvPython, nil
 }
 
 // probePackages checks which Python packages are importable.
@@ -499,38 +513,6 @@ func installPackages(python string, packages []string, out, errOut io.Writer) er
 		)
 	}
 	return nil
-}
-
-func preparePythonEnvironment(python string, out, errOut io.Writer) (string, error) {
-	cmd := exec.Command(python, "-c", "import sys; print(int(sys.prefix != sys.base_prefix))")
-	output, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("run selected Python %q: %w", python, err)
-	}
-	if strings.TrimSpace(string(output)) == "1" {
-		return python, nil
-	}
-
-	configDir := filepath.Dir(resolveSupportFile("conversation-stenography.local.json"))
-	venvDir := filepath.Join(configDir, ".conversation-stenography-venv")
-	venvPython := filepath.Join(venvDir, "bin", "python")
-	if runtime.GOOS == "windows" {
-		venvPython = filepath.Join(venvDir, "Scripts", "python.exe")
-	}
-	if _, err := os.Stat(venvPython); errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintf(out, "  Creating isolated environment at %s...\n", venvDir)
-		create := exec.Command(python, "-m", "venv", venvDir)
-		create.Stdout = out
-		create.Stderr = errOut
-		if err := create.Run(); err != nil {
-			return "", fmt.Errorf("create virtual environment (your Python may need its venv package): %w", err)
-		}
-	}
-	if err := exec.Command(venvPython, "-c", "import sys").Run(); err != nil {
-		return "", fmt.Errorf("created virtual environment is unusable at %s: %w", venvPython, err)
-	}
-	fmt.Fprintf(out, "  Using isolated Python: %s\n", venvPython)
-	return venvPython, nil
 }
 
 const downloadPathMarker = "CONVERSATION_STENOGRAPHY_MODEL_PATH="

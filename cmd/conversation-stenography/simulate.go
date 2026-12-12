@@ -3,20 +3,21 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"strings"
 
-	conversationstenography "conversationstenography"
+	conversationstenography "github.com/nethical6/conversation-steganography"
 )
 
 // runSimulation creates two independent protocol participants backed by the
 // same local model. Every carrier sent by one side is decoded by the other, so
 // this exercises the real transport path without requiring another device.
 func runSimulation(args []string, in io.Reader, out, errOut io.Writer) error {
-	local, err := loadLocalGenerativeConfig(resolveSupportFile("conversation-stenography.local.json"))
+	local, err := loadLocalGenerativeConfig(configPath())
 	if err != nil {
 		return err
 	}
@@ -25,10 +26,7 @@ func runSimulation(args []string, in io.Reader, out, errOut io.Writer) error {
 	userA := fs.String("user-a", "Alice", "first simulated participant")
 	userB := fs.String("user-b", "Bob", "second simulated participant")
 	conversation := fs.String("conversation", "local-simulation", "simulation conversation identifier")
-	modelName := fs.String("model", envOr("CONVERSATION_STENOGRAPHY_MODEL", local.Model), "Hugging Face model name or local directory")
-	revision := fs.String("revision", envOr("CONVERSATION_STENOGRAPHY_REVISION", defaultString(local.Revision, "main")), "pinned model revision")
-	python := fs.String("python", envOr("CONVERSATION_STENOGRAPHY_PYTHON", defaultString(local.Python, "python3")), "Python interpreter")
-	runtimeName := fs.String("runtime", envOr("CONVERSATION_STENOGRAPHY_RUNTIME", defaultString(local.Runtime, "transformers")), "transformers or mlx")
+	settings := addModelFlags(fs, local)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -46,28 +44,20 @@ func runSimulation(args []string, in io.Reader, out, errOut io.Writer) error {
 	if strings.TrimSpace(*conversation) == "" {
 		return errors.New("-conversation cannot be empty")
 	}
-	if *modelName == "" {
-		return errors.New("-model is required (run 'conversation-stenography setup' first)")
+	if settings.Model == "" {
+		return errors.New("no model is configured: run 'conversation-stenography setup' first (or pass -model)")
 	}
 
-	key, err := conversationKey(*conversation, true, errOut)
-	if err != nil {
+	// Nothing is saved, so both participants share a throwaway key instead
+	// of asking for a phrase.
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
 		return err
-	}
-	backendPath := resolveSupportFile("python/hf_model.py")
-	modelArgs := []string{"--model", *modelName, "--revision", *revision}
-	switch *runtimeName {
-	case "mlx":
-		backendPath = resolveSupportFile("python/mlx_model.py")
-	case "transformers":
-		modelArgs = append(modelArgs, "--device", "cpu", "--dtype", "float32")
-	default:
-		return fmt.Errorf("unknown runtime %q", *runtimeName)
 	}
 
 	fmt.Fprintln(out, "  ⏳ Loading model... (this may take a moment)")
 	ctx := context.Background()
-	model, err := conversationstenography.NewProcessModel(ctx, *python, append([]string{backendPath}, modelArgs...)...)
+	model, err := settings.start(ctx)
 	if err != nil {
 		return err
 	}

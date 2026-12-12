@@ -1,5 +1,5 @@
 {
-  "_comment": "Generate conversation-stenography.local.json automatically by running: ./conversation-stenography setup",
+  "_comment": "conversation-stenography setup writes this file to ~/.conversation-stenography/config.json for you",
   "runtime": "transformers",
   "python": "python3",
   "model": "openai-community/gpt2",

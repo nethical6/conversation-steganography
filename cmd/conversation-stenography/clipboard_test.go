@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	conversationstenography "conversationstenography"
+	conversationstenography "github.com/nethical6/conversation-steganography"
 )
 
 // stubClipboard replaces the system clipboard for one test.
@@ -73,7 +73,8 @@ func TestChatCopiesFirstBubbleAfterSending(t *testing.T) {
 	state := persistedChainState{Version: chainStateVersion, Conversation: "copy", Decrypted: map[string]string{}}
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	var out, errOut bytes.Buffer
-	if err := interactiveChain(context.Background(), strings.NewReader("hello\n/quit\n"), &out, &errOut, chain, &state, statePath, "alex", true, key); err != nil {
+	session := chatSession{chain: chain, state: &state, statePath: statePath, stateKey: key, me: "alex", platformMode: true}
+	if err := session.run(context.Background(), strings.NewReader("hello\n/quit\n"), &out, &errOut); err != nil {
 		t.Fatal(err)
 	}
 	if len(state.Records) != 1 || len(*written) != 1 {

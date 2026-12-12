@@ -32,43 +32,60 @@ personal note:  I’m 18, and I’m definitely not the first person to explore t
 
 ### 1. Install
 
-```sh
-# Clone and build
-git clone https://github.com/nethical/conversation-stenography.git
-cd conversation-stenography
-go build -o conversation-stenography ./cmd/conversation-stenography
-```
-
-### 2. First run — setup wizard
+You need [Go 1.22+](https://go.dev/dl/) to build and Python 3.9+ to run the model.
 
 ```sh
-./conversation-stenography
+go install github.com/nethical6/conversation-steganography/cmd/conversation-stenography@latest
 ```
 
-On first run, Conversation Stenography walks you through everything:
-- Lets you pick an AI model (with recommendations for your system)
-- Downloads the model automatically
-- Creates your config file
+This puts `conversation-stenography` in `~/go/bin` (add that folder to your `PATH` if your shell can't find it). The program is a single file with the Python model code built in, so you can run it from any folder.
 
-That's it. You're ready to chat.
-
-### Test with two users on one device
-
-You do not need two computers or phones to verify that Conversation Stenography works. After
-setup, start a local two-person simulation:
+Or build from a clone:
 
 ```sh
-./conversation-stenography simulate
+git clone https://github.com/nethical6/conversation-steganography.git
+cd conversation-steganography
+go install ./cmd/conversation-stenography
 ```
 
-Enter your shared secret phrase when prompted. The terminal starts as Alice:
+### 2. Set up
+
+```sh
+conversation-stenography setup
+```
+
+Press Enter at each step to take the recommended choice:
+
+1. **Pick a model.** Only models that run on your machine are listed.
+2. **Python environment.** Setup finds Python, creates a private environment in `~/.conversation-stenography/venv` and installs the packages the model needs. It never changes your system Python or another project's environment.
+3. **Download the model.** Files you already downloaded are reused.
+
+At the end you get a **setup code** such as `139B-7A0E`. Your friend runs setup with the same model, and should see the same code. If the codes differ, you can't read each other's messages.
+
+To skip the questions, which is also the easiest thing to send your friend:
+
+```sh
+conversation-stenography setup -model llama-3b -yes
+```
+
+Running `conversation-stenography` with no arguments starts setup the first time, too.
+
+### 3. Try it on your own
+
+You don't need two computers or phones to check that everything works:
+
+```sh
+conversation-stenography simulate
+```
+
+The terminal starts as Alice. Nothing is saved, so there is no phrase to type:
 
 ```text
 Alice> Meet me outside at six.
   Generating and transporting cover text...
 
   Cover text (what the messaging app would see):
-  <innocent-looking generated message>
+  💬 <innocent-looking generated message>
 
   Bob decoded: Meet me outside at six.
 
@@ -76,9 +93,9 @@ Bob> That works for me.
 ```
 
 Each turn uses two independent protocol participants. One generates the cover
-text and the other decodes it, then the prompt automatically switches users.
-This exercises the same encryption, model encoding, decoding, and conversation
-chain used between separate devices.
+text and the other decodes it, then the prompt switches users. This exercises
+the same encryption, model encoding, decoding and conversation chain used
+between separate devices.
 
 Simulation commands:
 
@@ -92,16 +109,32 @@ Simulation commands:
 Names and the test conversation can be customized:
 
 ```sh
-./conversation-stenography simulate -user-a Alex -user-b Samir -conversation test-chat
+conversation-stenography simulate -user-a Alex -user-b Samir -conversation test-chat
 ```
 
-### 3. Start chatting
+### 4. Start a conversation
 
 ```sh
-./conversation-stenography
+conversation-stenography
 ```
 
-The tool prompts you for a conversation name and your name, then drops you into the chat:
+The first time, it asks for:
+
+- **A conversation name.** Your friend types exactly the same name, so agree on it together.
+- **Your name.** Your friend needs it to read your messages.
+- **The secret phrase.** Type the one you agreed on, or press Enter and it creates a strong one (like `hxq4-m9tz-k2wf-7rbn-p3ce`). Give it to your friend in person, never through the chat app. The phrase is never saved, so keep it somewhere safe, such as a password manager.
+
+Next time, just pick the conversation:
+
+```text
+  Recent conversations:
+    [1] coffee-plans  (you are alex)
+    [n] Start a new conversation
+
+  Pick one [1]:
+```
+
+Then you're in the chat:
 
 ```
   ┌─────────────────────────────────────┐
@@ -110,19 +143,20 @@ The tool prompts you for a conversation name and your name, then drops you into 
 
   Conversation:  coffee-plans
   You are:       alex
+  Setup code:    139B-7A0E  (your friend's must match)
 
   HOW TO USE:
   • Type a message and press Enter → generates cover text to send
     (long messages become a few chat bubbles; send each one)
-  • /copy N → copy bubble N of your last message
-  • /paste SENDER → paste a message you received from someone
+  • /copy → copy the next bubble to your clipboard
+  • /paste → decode a message your friend sent you
   • /help → see all commands
   • /quit → save and exit
 
 alex>
 ```
 
-### 4. Send a message
+### 5. Send a message
 
 Just type your secret message:
 
@@ -141,12 +175,12 @@ alex> Hey, can we meet tomorrow at noon?
 
 Bubble 1 is already on your clipboard: paste it into WhatsApp/Telegram/Signal and send it, then type `/copy` for the next one. Short messages are often a single bubble.
 
-### 5. Receive a message
+### 6. Receive a message
 
-When your friend sends you a response through the messaging app:
+When your friend sends you a response through the messaging app, type `/paste` and paste each bubble on its own line:
 
 ```
-alex> /paste bob
+alex> /paste
   Paste the message received from bob below, one bubble per line,
   or type /clip to paste from the clipboard. Type /end when done:
 
@@ -156,6 +190,27 @@ My friend went last week and said the carbonara was incredible.
 
   📩 Message from bob:
   Sure, noon works! See you there.
+```
+
+The very first time, before your friend has written anything, `/paste` asks who sent the message. After that it knows. In a group chat, name the sender: `/paste bob`.
+
+### Something not working?
+
+```sh
+conversation-stenography doctor
+```
+
+checks each part of the setup without loading the model, says how to fix what's broken, and shows your setup code:
+
+```text
+  ✅ Settings       /Users/alex/.conversation-stenography/config.json
+  ✅ Python         /Users/alex/.conversation-stenography/venv/bin/python (Python 3.12.13)
+  ✅ Packages       everything the mlx runtime needs
+  ✅ Model          mlx-community/Llama-3.2-3B-Instruct-4bit@7f0dc925e0d0afb0322d96f9255cfddf2ba5636e
+  ✅ Backend        /Users/alex/.conversation-stenography/backend/c343f5c5157c/mlx_model.py
+  ✅ Clipboard      pbcopy
+
+  Setup code: 139B-7A0E
 ```
 
 ## How It Works (for the curious)
@@ -193,22 +248,22 @@ Two steps keep the cover text short:
 
 ## Setup for Two People
 
-Both people need the **exact same** configuration:
+Both people need the **exact same** model and settings:
 
-1. **Meet in person** and agree on:
-   - A **secret phrase** (6+ random words, e.g. `"purple elephant dances under crimson moonlight"`)
-   - A **conversation name** (e.g. `"coffee-plans"`)
-   - The **same model** (e.g. both pick option 1 in the setup wizard)
-
-2. **Each person runs:**
+1. **Each person runs setup with the same model**, for example:
    ```sh
-   ./conversation-stenography
-   # Enter the same conversation name
-   # Enter your own name
-   # Enter the shared secret phrase when prompted
+   conversation-stenography setup -model llama-3b
    ```
+   and you compare setup codes. They must match.
 
-3. **Exchange messages** through any messaging app — just copy/paste the cover text.
+2. **Meet in person** and agree on:
+   - A **conversation name** (e.g. `"coffee-plans"`)
+   - Each other's **names** in the conversation
+   - A **secret phrase**: let the tool create one, or use 6+ random words, e.g. `"purple elephant dances under crimson moonlight"`
+
+3. **Each person runs `conversation-stenography`**, chooses a new conversation and enters the same conversation name and phrase.
+
+4. **Exchange messages** through any messaging app: just copy and paste the cover text.
 
 > [!IMPORTANT]
 > Both people must process messages **in the exact same order** they appear in the messaging app. If you miss a message, use `/paste` to process it before sending your next reply.
@@ -217,11 +272,12 @@ Both people need the **exact same** configuration:
 
 | Command | What it does |
 |---|---|
-| `./conversation-stenography` | Start chatting (or first-run setup) |
-| `./conversation-stenography setup` | Re-run the setup wizard |
-| `./conversation-stenography simulate` | Test two independent users on one device |
-| `./conversation-stenography conversations` | List your saved conversations |
-| `./conversation-stenography chat -conversation NAME -me NAME` | Start with explicit flags |
+| `conversation-stenography` | Set up on first run, then start or resume a conversation |
+| `conversation-stenography setup` | Choose a model and install it (`-model NAME`, `-yes`, `-python PATH`) |
+| `conversation-stenography simulate` | Test two independent users on one device |
+| `conversation-stenography doctor` | Check the setup and show your setup code |
+| `conversation-stenography conversations` | List your saved conversations |
+| `conversation-stenography chat -conversation NAME -me NAME` | Start with explicit flags |
 
 ### In-chat commands
 
@@ -229,7 +285,7 @@ Both people need the **exact same** configuration:
 |---|---|
 | _(just type)_ | Send an encrypted message; bubble 1 is copied to your clipboard |
 | `/copy [N]` | Copy bubble N of your last message (default: the next one) |
-| `/paste NAME` | Decode a received message from NAME: paste its bubbles one per line, or type `/clip` to paste from the clipboard, then `/end` |
+| `/paste [NAME]` | Decode a received message: paste its bubbles one per line, or type `/clip` to paste from the clipboard, then `/end`. NAME defaults to the other person in a two-person chat |
 | `/send` | Multi-line message (end with `/end`) |
 | `/show` | Show conversation history |
 | `/status` | Show sync info (useful for debugging) |
@@ -240,22 +296,37 @@ Both people need the **exact same** configuration:
 
 The setup wizard offers these models:
 
-| Model | Size | Runtime | Best for |
-|---|---|---|---|
-| **Llama 3.2 3B (4-bit)** | ~2 GB | MLX | Apple Silicon Macs (recommended) |
-| **Llama 3.2 1B (4-bit)** | ~1 GB | MLX | Apple Silicon (lightweight) |
-| **Llama 3.1 8B (4-bit)** | ~5 GB | MLX | Apple Silicon (best quality) |
-| **GPT-2** | ~500 MB | Transformers | Any system |
-| **GPT-2 Medium** | ~1.5 GB | Transformers | Any system (better quality) |
+| Model | `-model` | Size | Runtime | Best for |
+|---|---|---|---|---|
+| **Llama 3.2 3B (4-bit)** | `llama-3b` | ~2 GB | MLX | Apple Silicon Macs (recommended) |
+| **Llama 3.2 1B (4-bit)** | `llama-1b` | ~1 GB | MLX | Apple Silicon (lightweight) |
+| **Llama 3.1 8B (4-bit)** | `llama-8b` | ~5 GB | MLX | Apple Silicon (best quality) |
+| **GPT-2** | `gpt2` | ~500 MB | Transformers | Any system |
+| **GPT-2 Medium** | `gpt2-medium` | ~1.5 GB | Transformers | Any system (better quality) |
 
 ### Prerequisites
 
 - **Go 1.22+** (to build)
-- **Python 3.9+**
+- **Python 3.9+** (setup prefers 3.12, then 3.11, 3.13 and 3.10, which PyTorch and MLX publish packages for; pass `-python PATH` to choose)
 
-The setup wizard creates an isolated virtual environment when necessary and
-installs `mlx-lm` (Apple Silicon) or `torch + transformers` (other systems),
-plus `huggingface-hub`. You do not need to install the `hf` command separately.
+Setup installs `mlx-lm` (Apple Silicon) or `torch + transformers` (other systems),
+plus `huggingface-hub`, into its own environment. You do not need to install the
+`hf` command separately.
+
+## Where things are stored
+
+Everything the tool creates is in `~/.conversation-stenography`:
+
+| Path | What it is |
+|---|---|
+| `config.json` | Settings written by setup |
+| `venv/` | The private Python environment |
+| `backend/` | The Python model code, unpacked from the program |
+| `conversations/` | Conversation state, encrypted with your phrase |
+| `recent.json` | Names of recent conversations, for the resume menu |
+
+Models are kept in the Hugging Face cache (`~/.cache/huggingface`). To uninstall, delete
+`~/.conversation-stenography`, the program and, if you like, the model from that cache.
 
 ## Environment Variables
 
@@ -265,18 +336,18 @@ For automation and scripting:
 |---|---|
 | `CONVERSATION_STENOGRAPHY_SECRET` | Shared phrase (alternative to interactive prompt) |
 | `CONVERSATION_STENOGRAPHY_KEY` | Base64 key (legacy, prefer `CONVERSATION_STENOGRAPHY_SECRET`) |
-| `CONVERSATION_STENOGRAPHY_CONFIG` | Path to config file (default: `conversation-stenography.local.json`) |
+| `CONVERSATION_STENOGRAPHY_CONFIG` | Path to the settings file (default: `~/.conversation-stenography/config.json`) |
 | `CONVERSATION_STENOGRAPHY_MODEL` | Override model path |
 | `CONVERSATION_STENOGRAPHY_PYTHON` | Override Python path |
 | `CONVERSATION_STENOGRAPHY_RUNTIME` | Override runtime (`mlx` or `transformers`) |
 
-Runtime configuration is machine-specific and is intentionally not committed.
-Run `conversation-stenography setup` to generate
-`conversation-stenography.local.json`, or copy
+Run `conversation-stenography setup` to write the settings file, or copy
 `conversation-stenography.example.json` and adjust it for your environment.
-Never commit local model paths, interpreter paths, or credentials.
+A `conversation-stenography.local.json` in the current folder or next to the
+program, where earlier versions kept it, still takes precedence. It is
+machine-specific: never commit local model paths, interpreter paths, or credentials.
 
-Settings that shape the cover text (both people need the same values):
+Settings that shape the cover text (both people need the same values; the setup code changes when any of them does):
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -294,7 +365,7 @@ For shell automation (e.g. bots, CI, automated relays):
 
 ```sh
 export CONVERSATION_STENOGRAPHY_SECRET='purple elephant dances under crimson moonlight'
-./conversation-stenography chat -conversation coffee-plans -me alex
+conversation-stenography chat -conversation coffee-plans -me alex
 ```
 
 ### Multi-party chains (advanced)
@@ -305,11 +376,11 @@ For programmatic multi-party message exchange:
 export CONVERSATION_STENOGRAPHY_KEY="$(openssl rand -base64 32)"
 
 # Bob sends
-printf 'hi alex' | ./conversation-stenography chain-send \
+printf 'hi alex' | conversation-stenography chain-send \
   -conversation friends -state bob.state -from bob > record-1.json
 
 # Alex receives
-./conversation-stenography chain-receive \
+conversation-stenography chain-receive \
   -conversation friends -state alex.state < record-1.json
 ```
 
@@ -318,7 +389,7 @@ printf 'hi alex' | ./conversation-stenography chain-send \
 - **Messages must be copied exactly.** No autocorrect, no formatting, no smart quotes. Spaces and blank lines around a bubble don't matter, but the text of each bubble must be byte-for-byte identical.
 - **Send every bubble, in order.** When the cover text has several bubbles, send each as its own message in the order shown, and paste them all (one per line) when receiving.
 - **Process messages in order.** Both people must paste received messages in the exact order they appear in the messaging app.
-- **Same model required.** Both people must use the same AI model, same version, same settings. The setup wizard handles this.
+- **Same model required.** Both people must use the same AI model, same version, same settings. Compare setup codes to check. The code covers the model and settings but not Python package versions: if messages stop decoding after one of you updates packages, update both.
 - **The secret phrase is never stored.** You'll need to re-enter it each time you start Conversation Stenography (or set `CONVERSATION_STENOGRAPHY_SECRET`).
 
 ## Security Model
@@ -328,20 +399,24 @@ printf 'hi alex' | ./conversation-stenography chain-send \
 - Every message is chained — each carrier authenticates the sender, conversation ID, message index, and the hash of all previous messages.
 - The shared phrase is stretched with **PBKDF2-HMAC-SHA-256** (600,000 iterations).
 - The AI model runs **100% locally**. No API calls, no cloud, no telemetry.
-- Conversation state is encrypted at rest with AES-GCM.
+- Conversation state is encrypted at rest with AES-GCM. The names of conversations and of their participants are not: they appear in the state file names and in `recent.json`.
 
 ## Upgrading
 
 This version changes the message format (8-byte tag, model compression, chat bubbles). Both people must upgrade, and conversation state from an earlier version is rejected: start a new conversation (or delete the old state file) after upgrading.
 
+New setups keep their settings and Python environment in `~/.conversation-stenography`. An existing `conversation-stenography.local.json` keeps working, and setup updates it in place. To move to the new layout, delete it and run `conversation-stenography setup` again.
+
 ## Building from source
 
 ```sh
-git clone https://github.com/nethical6/conversation-stenography.git
-cd conversation-stenography
+git clone https://github.com/nethical6/conversation-steganography.git
+cd conversation-steganography
 go build -o conversation-stenography ./cmd/conversation-stenography
 go test ./...
 ```
+
+The files in `python/` are built into the program, so rebuild after changing them.
 
 ## License
 

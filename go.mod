@@ -1,4 +1,4 @@
-module conversationstenography
+module github.com/nethical6/conversation-steganography
 
 go 1.22
 

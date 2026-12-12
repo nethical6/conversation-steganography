@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	conversationstenography "conversationstenography"
+	conversationstenography "github.com/nethical6/conversation-steganography"
 )
 
 type simulationTestModel struct{}
