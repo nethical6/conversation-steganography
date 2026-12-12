@@ -9,7 +9,7 @@ Conversation Stenography lets two people have a completely private conversation 
 - Governments are moving toward scanning private messages
 - Sending normal encrypted messages is risky because it might flag you on basis of suspicioun 
 
-personal note:  I’m 18, and I’m definitely not the first person to explore this idea. LLM-based steganography has existed for years, even GPT-2, the local model used by this project, was released in 2019. People far capable than me have likely been experimenting with techniques like this for a long time. This project simply demonstrates a practical use case for LLMs that may already be operating at scale.
+personal note:  I’m 18, and I’m definitely not the first person to explore this idea. LLM-based steganography has existed for years, even GPT-2, one of the local models this project supports, was released in 2019. People far capable than me have likely been experimenting with techniques like this for a long time. This project simply demonstrates a practical use case for LLMs that may already be operating at scale.
 
 > [!CAUTION]
 > **Educational Use Only**
@@ -112,7 +112,9 @@ The tool prompts you for a conversation name and your name, then drops you into 
   You are:       alex
 
   HOW TO USE:
-  • Type a message and press Enter → generates cover text to copy
+  • Type a message and press Enter → generates cover text to send
+    (long messages become a few chat bubbles; send each one)
+  • /copy N → copy bubble N of your last message
   • /paste SENDER → paste a message you received from someone
   • /help → see all commands
   • /quit → save and exit
@@ -128,15 +130,16 @@ Just type your secret message:
 alex> Hey, can we meet tomorrow at noon?
   ⏳ Generating cover text...
 
-  ┌─── COPY THIS into your messaging app ───┐
+  ┌─── SEND THESE 2 MESSAGES in order ───┐
 
-  I was thinking about trying that new place downtown.
-  Have you been there before? I heard they have great pasta.
+  [1] I was thinking about trying that new place downtown, I heard they have great pasta.
+  [2] Have you been there before?
 
-  └─── END — send as alex ───────────────────┘
+  └─── END — send as alex ───────────────┘
+  📋 Copied bubble 1 of 2. After sending it, /copy copies bubble 2.
 ```
 
-Copy the cover text and paste it into WhatsApp/Telegram/Signal.
+Bubble 1 is already on your clipboard: paste it into WhatsApp/Telegram/Signal and send it, then type `/copy` for the next one. Short messages are often a single bubble.
 
 ### 5. Receive a message
 
@@ -144,11 +147,11 @@ When your friend sends you a response through the messaging app:
 
 ```
 alex> /paste bob
-  Paste the exact message received from bob below.
-  Then type /end on a new line when done:
+  Paste the message received from bob below, one bubble per line,
+  or type /clip to paste from the clipboard. Type /end when done:
 
-Yeah the pasta place sounds great! My friend went last week
-and said the carbonara was incredible.
+Yeah the pasta place sounds great!
+My friend went last week and said the carbonara was incredible.
 /end
 
   📩 Message from bob:
@@ -177,8 +180,13 @@ Normal-looking chat text  →  WhatsApp/Telegram/Signal  →  Friend's Conversat
   Original message
 ```
 
+Two steps keep the cover text short:
+
+- **The model compresses your message first.** Casual text is exactly what a language model predicts well: with Llama 3.2 3B, a 138-character test message packed to 20 bytes, against 97 with the static packers alone.
+- **Long cover text is split into chat bubbles** at the points where the model would end a message, so it reads like someone sending a few texts in a row rather than one wall of text.
+
 **Key security properties:**
-- **AES-SIV encryption** — military-grade authenticated encryption
+- **AES-SIV encryption** — authenticated encryption with a 64-bit tag (see [Security Model](#security-model))
 - **Conversation chain** — every message is cryptographically linked to the previous one; tampering, deletion, or reordering is detected
 - **Local AI model** — the model runs entirely on your device, nothing is sent to the cloud
 - **Shared secret phrase** — derived using PBKDF2 with 600,000 rounds; never stored on disk
@@ -219,8 +227,9 @@ Both people need the **exact same** configuration:
 
 | Command | What it does |
 |---|---|
-| _(just type)_ | Send an encrypted message |
-| `/paste NAME` | Decode a received message from NAME |
+| _(just type)_ | Send an encrypted message; bubble 1 is copied to your clipboard |
+| `/copy [N]` | Copy bubble N of your last message (default: the next one) |
+| `/paste NAME` | Decode a received message from NAME: paste its bubbles one per line, or type `/clip` to paste from the clipboard, then `/end` |
 | `/send` | Multi-line message (end with `/end`) |
 | `/show` | Show conversation history |
 | `/status` | Show sync info (useful for debugging) |
@@ -267,6 +276,14 @@ Run `conversation-stenography setup` to generate
 `conversation-stenography.example.json` and adjust it for your environment.
 Never commit local model paths, interpreter paths, or credentials.
 
+Settings that shape the cover text (both people need the same values):
+
+| Setting | Default | What it does |
+|---|---|---|
+| `max_questions` | `2` | Question marks allowed per message. Once reached, the model can no longer pick tokens containing `?`. Negative lifts the cap. |
+| `max_bubble_chars` | `320` | A bubble closes at the next sentence end after this many characters, even if the model would keep going. |
+| `history_messages` | `6` (`3` for GPT-2) | How many earlier messages the model sees. Older ones still count for the chain, but no longer slow every message down or overflow GPT-2's 1,024-token context. Negative shows the whole history. |
+
 Existing installations can continue using `decalgo.local.json`,
 `~/.decalgo/conversations`, and `DECALGO_*` variables while migrating. New
 files and documentation use the Conversation Stenography names.
@@ -298,18 +315,24 @@ printf 'hi alex' | ./conversation-stenography chain-send \
 
 ## Important Notes
 
-- **Messages must be copied exactly.** No autocorrect, no formatting, no smart quotes. Copy and paste the cover text byte-for-byte.
+- **Messages must be copied exactly.** No autocorrect, no formatting, no smart quotes. Spaces and blank lines around a bubble don't matter, but the text of each bubble must be byte-for-byte identical.
+- **Send every bubble, in order.** When the cover text has several bubbles, send each as its own message in the order shown, and paste them all (one per line) when receiving.
 - **Process messages in order.** Both people must paste received messages in the exact order they appear in the messaging app.
 - **Same model required.** Both people must use the same AI model, same version, same settings. The setup wizard handles this.
 - **The secret phrase is never stored.** You'll need to re-enter it each time you start Conversation Stenography (or set `CONVERSATION_STENOGRAPHY_SECRET`).
 
 ## Security Model
 
-- Messages are encrypted with **AES-SIV** (Synthetic Initialization Vector), which provides both confidentiality and integrity.
+- Messages are encrypted with **AES-SIV** (Synthetic Initialization Vector), which provides both confidentiality and integrity. The synthetic IV, which doubles as the authentication tag, is truncated to **8 bytes**: every hidden byte costs about ten characters of cover text, and the full 16-byte tag was most of a short message. A forged message is accepted with odds of about 2^-53: the receiver tries every combination of possible message end, carrier trial and packing mode, typically around a thousand, and the search is capped so the odds stay below 2^-49. Each attempt has to be delivered as a visible chat message.
+- Messages compressed with the model are decompressed only after authentication, and the receiver re-encodes what it decoded and requires the exact same bytes, so a peer whose model behaves differently gets an error rather than a different message.
 - Every message is chained — each carrier authenticates the sender, conversation ID, message index, and the hash of all previous messages.
 - The shared phrase is stretched with **PBKDF2-HMAC-SHA-256** (600,000 iterations).
 - The AI model runs **100% locally**. No API calls, no cloud, no telemetry.
 - Conversation state is encrypted at rest with AES-GCM.
+
+## Upgrading
+
+This version changes the message format (8-byte tag, model compression, chat bubbles). Both people must upgrade, and conversation state from an earlier version is rejected: start a new conversation (or delete the old state file) after upgrading.
 
 ## Building from source
 

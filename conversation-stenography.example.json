@@ -1,4 +1,3 @@
-
 {
   "_comment": "Generate conversation-stenography.local.json automatically by running: ./conversation-stenography setup",
   "runtime": "transformers",
@@ -21,5 +20,8 @@
   "naturalness_slack": 0.35,
   "semantic_judge": false,
   "semantic_threshold": -6,
-  "length_bias": 0.1
+  "length_bias": 0.1,
+  "max_questions": 2,
+  "max_bubble_chars": 320,
+  "history_messages": 3
 }
