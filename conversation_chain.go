@@ -111,6 +111,8 @@ func NewConversationChain(model LanguageModel, key []byte, conversation string, 
 		baseConfig: withChainDefaults(cfg), sequences: make(map[string]uint64), chain: seed}, nil
 }
 
+const defaultHistoryMessages = 6
+
 // usesLlamaChatFormat reports whether prompts follow the Llama 3 chat
 // template. ChainSystem prompts always do; see messageConfig.
 func usesLlamaChatFormat(cfg GenerativeConfig) bool {
@@ -120,6 +122,9 @@ func usesLlamaChatFormat(cfg GenerativeConfig) bool {
 // withChainDefaults fills in the conversation protocol's defaults for
 // settings a configuration leaves empty.
 func withChainDefaults(cfg GenerativeConfig) GenerativeConfig {
+	if cfg.HistoryMessages == 0 {
+		cfg.HistoryMessages = defaultHistoryMessages
+	}
 	if cfg.BubbleSeparator == "" && cfg.Coding == "arithmetic" && !cfg.RefreshSentences {
 		// Bubbles are paragraphs of one reply. Opening a new assistant turn
 		// instead makes a chat model answer its own previous bubble.
@@ -339,15 +344,25 @@ func (c *ConversationChain) usesUnframedArithmetic() bool {
 	return c.baseConfig.Coding == "arithmetic" && !c.baseConfig.RefreshSentences
 }
 
+// promptHistory is the window of recent records shown to the model.
+func (c *ConversationChain) promptHistory() []ChainRecord {
+	records := c.records
+	if window := c.baseConfig.HistoryMessages; window >= 0 && len(records) > window {
+		records = records[len(records)-window:]
+	}
+	return records
+}
+
 func (c *ConversationChain) messageConfig(from string) GenerativeConfig {
 	cfg := c.baseConfig
+	history := c.promptHistory()
 	if cfg.ChainSystem != "" {
 		var transcript strings.Builder
 		if len(c.records) == 0 {
 			transcript.WriteString("The group chat has just started.")
 		} else {
 			transcript.WriteString("Earlier chat messages, oldest first:\n\n")
-			for _, record := range c.records {
+			for _, record := range history {
 				transcript.WriteString(escapePromptControl(record.Encrypted))
 				transcript.WriteString("\n\n")
 			}
@@ -361,7 +376,7 @@ func (c *ConversationChain) messageConfig(from string) GenerativeConfig {
 	var prompt strings.Builder
 	prompt.WriteString(cfg.Prompt)
 	prompt.WriteString("\n\nVisible group conversation:\n")
-	for _, record := range c.records {
+	for _, record := range history {
 		prompt.WriteString(record.Encrypted)
 		prompt.WriteString("\n\n")
 	}

@@ -78,7 +78,13 @@ type GenerativeConfig struct {
 	BubbleEnds []string
 	// MaxBubbleChars closes a bubble at the next sentence end once it holds
 	// this many characters, even if the model would go on. Zero means 320.
-	MaxBubbleChars   int
+	MaxBubbleChars int
+	// HistoryMessages is how many earlier chat messages a conversation chain
+	// puts in the model prompt. Older messages still bind the hash chain but
+	// no longer cost context, so long chats keep working on models with a
+	// short context window and every message costs the same time. Zero means
+	// 6; a negative value keeps the whole history.
+	HistoryMessages  int
 	ModelFingerprint string
 	// TokenCallback is called with each generated token's text as it is
 	// selected, providing real-time streaming of the carrier generation.

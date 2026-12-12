@@ -442,3 +442,39 @@ func TestSemanticHumanWritingJudge(t *testing.T) {
 		t.Fatal("judge accepted a model without explicit YES and NO scores")
 	}
 }
+
+func TestPromptHistoryIsWindowed(t *testing.T) {
+	ctx := context.Background()
+	key := []byte("0123456789abcdef0123456789abcdef")
+	for _, tc := range []struct {
+		window int
+		shown  int
+	}{{1, 1}, {0, 3}, {-1, 3}} {
+		cfg := GenerativeConfig{Prompt: "P", TopN: 4, Coding: "arithmetic", FinishTokens: 8, HistoryMessages: tc.window}
+		chain, err := NewConversationChain(newBubbleModel(), key, "history", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sent []string
+		for i := 0; i < 3; i++ {
+			record, err := chain.Send(ctx, "bob", []byte{byte(i)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sent = append(sent, record.Encrypted)
+		}
+		prompt := chain.messageConfig("bob").Prompt
+		shown := 0
+		for i, carrier := range sent {
+			if strings.Contains(prompt, carrier) {
+				shown++
+				if i < len(sent)-tc.shown {
+					t.Fatalf("window %d: prompt still shows message %d", tc.window, i)
+				}
+			}
+		}
+		if shown != tc.shown {
+			t.Fatalf("window %d: prompt shows %d of %d messages; want %d", tc.window, shown, len(sent), tc.shown)
+		}
+	}
+}
