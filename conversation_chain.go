@@ -400,7 +400,15 @@ func (c *ConversationChain) messageConfig(from string) GenerativeConfig {
 				transcript.WriteString("\n\n")
 			}
 		}
-		transcript.WriteString("\nWrite only one natural reply by the current participant. Do not include a name, label, signature, or transcript.")
+		if cfg.BubbleSeparator != "" {
+			// A carrier often has to go on after the model would have ended
+			// its turn. Asked for one reply, the model then drifts into
+			// assistant boilerplate ("Thank you for reaching out."); asked
+			// for texts in a row, carrying on is what it expects to do.
+			transcript.WriteString("\nWrite the current participant's next texts: a few short chat messages in a row, separated by blank lines, the way people text. Do not include a name, label, signature, or transcript.")
+		} else {
+			transcript.WriteString("\nWrite only one natural reply by the current participant. Do not include a name, label, signature, or transcript.")
+		}
 		cfg.Prompt = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n" + cfg.ChainSystem +
 			"<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n" + transcript.String() +
 			"<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
