@@ -1,6 +1,9 @@
 package conversationstenography
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // NextRequest asks a backend for the TopN best next-token candidates.
 type NextRequest struct {
@@ -34,7 +37,8 @@ type MaskingLanguageModel interface {
 // predicates are the single source of truth: backends receive the resulting
 // id sets rather than reimplementing the rules.
 var tokenMasks = map[string]func(string) bool{
-	"style": func(text string) bool { return !ordinaryVisibleToken(text) },
+	"style":    func(text string) bool { return !ordinaryVisibleToken(text) },
+	"question": func(text string) bool { return strings.Contains(text, "?") },
 }
 
 func maskExcludes(masks []string, text string) (string, bool) {

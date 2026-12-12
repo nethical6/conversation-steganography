@@ -34,6 +34,8 @@ type copySafeLanguageModel interface {
 	NextCopySafe(context.Context, []int, []int, int) ([]TokenCandidate, error)
 }
 
+const defaultMaxQuestions = 2
+
 // GenerativeConfig is shared protocol state, not a secret.
 type GenerativeConfig struct {
 	Prompt            string
@@ -50,7 +52,12 @@ type GenerativeConfig struct {
 	SemanticJudge     bool
 	SemanticThreshold float64
 	LengthBias        float64
-	ModelFingerprint  string
+	// MaxQuestions caps the question marks in a carrier. Once the carrier
+	// holds that many, tokens containing "?" are no longer candidates. Zero
+	// means the default (2); a negative value lifts the cap while generating
+	// (the human-writing check still rejects more than four).
+	MaxQuestions     int
+	ModelFingerprint string
 	// TokenCallback is called with each generated token's text as it is
 	// selected, providing real-time streaming of the carrier generation.
 	TokenCallback func(string)
@@ -119,6 +126,15 @@ func NewGenerativeCodec(model LanguageModel, cfg GenerativeConfig) (*GenerativeC
 	if cfg.LengthBias < 0 || cfg.LengthBias > 1 {
 		return nil, errors.New("length-bias must be between 0 and 1")
 	}
+	if cfg.MaxQuestions == 0 {
+		cfg.MaxQuestions = defaultMaxQuestions
+	}
+	if cfg.MaxQuestions < 0 {
+		cfg.MaxQuestions = -1
+	}
+	if cfg.MaxQuestions > 64 {
+		return nil, errors.New("max-questions must be at most 64")
+	}
 	if cfg.ModelFingerprint == "" {
 		cfg.ModelFingerprint = model.Fingerprint()
 	}
@@ -179,6 +195,65 @@ func (c *GenerativeCodec) EncodeUnframedWithMetrics(ctx context.Context, payload
 	return text, metrics, err
 }
 
+// carrierState is what a reader of the carrier has seen so far. Every token
+// filter is derived from it, so the encoder and the decoder ask the model for
+// identical candidate sets at every position.
+type carrierState struct {
+	context      []int // model context: prompt, any refreshed prompt, and carrier tokens
+	visible      []int // carrier tokens
+	questions    int   // question marks in the carrier so far
+	sinceRefresh int
+}
+
+func newCarrierState(prompt []int) *carrierState {
+	// visible is non-nil from the start so the first token is copy-safety checked too.
+	return &carrierState{context: append([]int(nil), prompt...), visible: []int{}}
+}
+
+func (s *carrierState) push(candidate TokenCandidate) {
+	s.context = append(s.context, candidate.ID)
+	s.visible = append(s.visible, candidate.ID)
+	s.questions += strings.Count(candidate.Text, "?")
+	s.sinceRefresh++
+}
+
+// masks lists the token sets excluded at the state's next position.
+func (c *GenerativeCodec) masks(s *carrierState) []string {
+	var masks []string
+	if c.cfg.StrictStyle {
+		masks = append(masks, "style")
+	}
+	if c.cfg.MaxQuestions >= 0 && s.questions >= c.cfg.MaxQuestions {
+		// An instruction-tuned model that is never allowed to end its turn
+		// keeps handing it back with another question, and the carrier then
+		// fails the human-writing check. Cap questions while generating.
+		masks = append(masks, "question")
+	}
+	return masks
+}
+
+func (c *GenerativeCodec) candidates(ctx context.Context, s *carrierState) ([]TokenCandidate, error) {
+	result, err := c.next(ctx, NextRequest{Tokens: s.context, Visible: s.visible, TopN: c.cfg.TopN, Masks: c.masks(s), EndToken: -1})
+	return result.Candidates, err
+}
+
+// choose appends the selected candidate to the carrier being encoded.
+func (c *GenerativeCodec) choose(s *carrierState, candidate TokenCandidate) {
+	s.push(candidate)
+	if c.cfg.TokenCallback != nil {
+		c.cfg.TokenCallback(candidate.Text)
+	}
+}
+
+func findCandidate(candidates []TokenCandidate, token int) int {
+	for i, candidate := range candidates {
+		if candidate.ID == token {
+			return i
+		}
+	}
+	return -1
+}
+
 func (c *GenerativeCodec) encode(ctx context.Context, payload []byte, metrics *CarrierMetrics, framed bool) (string, error) {
 	if uint64(len(payload)) > uint64(^uint32(0)) {
 		return "", errors.New("payload is too large")
@@ -188,17 +263,11 @@ func (c *GenerativeCodec) encode(ctx context.Context, payload []byte, metrics *C
 		data = binary.AppendUvarint(nil, uint64(len(payload)))
 		data = append(data, payload...)
 	}
-	contextTokens, err := c.model.Tokenize(ctx, c.cfg.Prompt)
+	prompt, err := c.model.Tokenize(ctx, c.cfg.Prompt)
 	if err != nil {
 		return "", fmt.Errorf("tokenize prompt: %w", err)
 	}
-	estimatedTokens := len(data) * 8
-	if c.cfg.Coding == "uniform" {
-		estimatedTokens = (len(data)*8 + c.bits - 1) / c.bits
-	}
-	generated := make([]int, 0, estimatedTokens)
-	sinceRefresh := 0
-	bitOffset := 0
+	st := newCarrierState(prompt)
 	if c.cfg.Coding == "arithmetic" {
 		readOffset := 0
 		sourceBit := func(offset int) int {
@@ -226,7 +295,7 @@ func (c *GenerativeCodec) encode(ctx context.Context, payload []byte, metrics *C
 		// carrier.
 		targetBits := len(data) * 8
 		for confirmed < targetBits {
-			candidates, err := c.candidates(ctx, contextTokens, generated)
+			candidates, err := c.candidates(ctx, st)
 			if err != nil {
 				return "", err
 			}
@@ -240,32 +309,26 @@ func (c *GenerativeCodec) encode(ctx context.Context, payload []byte, metrics *C
 				return "", errors.New("arithmetic coder desynchronized")
 			}
 			metrics.observe(candidates, symbol)
-			token := candidates[symbol].ID
-			if c.cfg.TokenCallback != nil {
-				c.cfg.TokenCallback(candidates[symbol].Text)
-			}
-			generated = append(generated, token)
-			contextTokens = append(contextTokens, token)
-			sinceRefresh++
-			if confirmed < targetBits && c.cfg.RefreshSentences && sentenceEnded(candidates[symbol].Text, sinceRefresh) {
-				contextTokens, err = c.refreshedContext(ctx, generated)
+			c.choose(st, candidates[symbol])
+			if confirmed < targetBits && c.cfg.RefreshSentences && sentenceEnded(candidates[symbol].Text, st.sinceRefresh) {
+				st.context, err = c.refreshedContext(ctx, st.visible)
 				if err != nil {
 					return "", err
 				}
-				sinceRefresh = 0
+				st.sinceRefresh = 0
 			}
-			if len(generated) > len(data)*64+1024 {
-				return "", fmt.Errorf("arithmetic coder failed to make progress after %d tokens (%d/%d bits confirmed)", len(generated), confirmed, targetBits)
+			if len(st.visible) > len(data)*64+1024 {
+				return "", fmt.Errorf("arithmetic coder failed to make progress after %d tokens (%d/%d bits confirmed)", len(st.visible), confirmed, targetBits)
 			}
 		}
-		bitOffset = confirmed
 	} else {
+		bitOffset := 0
 		for bitOffset < len(data)*8 {
-			candidates, err := c.candidates(ctx, contextTokens, generated)
+			candidates, err := c.candidates(ctx, st)
 			if err != nil {
 				return "", err
 			}
-			var token, selected int
+			var selected int
 			if c.cfg.Coding == "huffman" {
 				tree, err := buildHuffman(candidates, c.cfg.Temperature)
 				if err != nil {
@@ -282,41 +345,35 @@ func (c *GenerativeCodec) encode(ctx context.Context, payload []byte, metrics *C
 					}
 				}
 				selected = leaf.candidate
-				token = candidates[selected].ID
 			} else {
-				bucket := readBits(data, bitOffset, c.bits)
+				selected = readBits(data, bitOffset, c.bits)
 				bitOffset += c.bits
-				selected = bucket
-				token = candidates[bucket].ID
 			}
 			metrics.observe(candidates, selected)
-			if c.cfg.TokenCallback != nil {
-				c.cfg.TokenCallback(candidates[selected].Text)
-			}
-			generated = append(generated, token)
-			contextTokens = append(contextTokens, token)
+			c.choose(st, candidates[selected])
 		}
 	}
-	currentText, err := c.model.Detokenize(ctx, generated)
+	return c.finish(ctx, st, metrics)
+}
+
+// finish appends greedy tokens until the carrier ends a sentence, then checks
+// that the text re-tokenizes to exactly the chosen tokens.
+func (c *GenerativeCodec) finish(ctx context.Context, st *carrierState, metrics *CarrierMetrics) (string, error) {
+	currentText, err := c.model.Detokenize(ctx, st.visible)
 	if err != nil {
 		return "", fmt.Errorf("inspect generated ending: %w", err)
 	}
 	needsFinish := !endsSentence(currentText)
 	for i := 0; needsFinish && i < c.cfg.FinishTokens; i++ {
-		candidates, err := c.candidates(ctx, contextTokens, generated)
+		candidates, err := c.candidates(ctx, st)
 		if err != nil {
 			return "", err
 		}
-		token := candidates[0].ID
 		if metrics != nil {
 			metrics.FinishTokens++
 		}
-		if c.cfg.TokenCallback != nil {
-			c.cfg.TokenCallback(candidates[0].Text)
-		}
-		generated = append(generated, token)
-		contextTokens = append(contextTokens, token)
-		partial, err := c.model.Detokenize(ctx, generated)
+		c.choose(st, candidates[0])
+		partial, err := c.model.Detokenize(ctx, st.visible)
 		if err != nil {
 			return "", fmt.Errorf("detokenize finishing tokens: %w", err)
 		}
@@ -325,30 +382,41 @@ func (c *GenerativeCodec) encode(ctx context.Context, payload []byte, metrics *C
 			break
 		}
 	}
-	text, err := c.model.Detokenize(ctx, generated)
+	text, err := c.model.Detokenize(ctx, st.visible)
 	if err != nil {
 		return "", fmt.Errorf("detokenize generated tokens: %w", err)
 	}
+	if err := c.checkRoundTrip(ctx, text, st.visible); err != nil {
+		return "", err
+	}
+	return text, nil
+}
+
+// errNotTransportSafe marks carriers that would not survive being copied as
+// plain text. Another carrier trial may still succeed.
+var errNotTransportSafe = errors.New("tokenizer cannot losslessly represent generated token sequence")
+
+func (c *GenerativeCodec) checkRoundTrip(ctx context.Context, text string, generated []int) error {
 	// Text transport is only reversible if the tokenizer recreates the exact IDs.
 	roundTrip, err := c.model.Tokenize(ctx, text)
 	if err != nil {
-		return "", fmt.Errorf("validate generated text: %w", err)
+		return fmt.Errorf("validate generated text: %w", err)
 	}
-	if !equalInts(generated, roundTrip) {
-		position := 0
-		for position < len(generated) && position < len(roundTrip) && generated[position] == roundTrip[position] {
-			position++
-		}
-		var generatedID, roundTripID int = -1, -1
-		if position < len(generated) {
-			generatedID = generated[position]
-		}
-		if position < len(roundTrip) {
-			roundTripID = roundTrip[position]
-		}
-		return "", fmt.Errorf("tokenizer cannot losslessly represent generated token sequence: mismatch at %d (%d != %d; lengths %d/%d)", position, generatedID, roundTripID, len(generated), len(roundTrip))
+	if equalInts(generated, roundTrip) {
+		return nil
 	}
-	return text, nil
+	position := 0
+	for position < len(generated) && position < len(roundTrip) && generated[position] == roundTrip[position] {
+		position++
+	}
+	var generatedID, roundTripID int = -1, -1
+	if position < len(generated) {
+		generatedID = generated[position]
+	}
+	if position < len(roundTrip) {
+		roundTripID = roundTrip[position]
+	}
+	return fmt.Errorf("%w: mismatch at %d (%d != %d; lengths %d/%d)", errNotTransportSafe, position, generatedID, roundTripID, len(generated), len(roundTrip))
 }
 
 // Decode reconstructs the framed payload from a complete generated text.
@@ -357,30 +425,25 @@ func (c *GenerativeCodec) Decode(ctx context.Context, text string) ([]byte, erro
 	if err != nil {
 		return nil, fmt.Errorf("tokenize generated text: %w", err)
 	}
-	contextTokens, err := c.model.Tokenize(ctx, c.cfg.Prompt)
+	prompt, err := c.model.Tokenize(ctx, c.cfg.Prompt)
 	if err != nil {
 		return nil, fmt.Errorf("tokenize prompt: %w", err)
 	}
+	st := newCarrierState(prompt)
 	if c.cfg.Coding == "arithmetic" {
-		return c.decodeArithmetic(ctx, observed, contextTokens)
+		return c.decodeArithmetic(ctx, observed, st)
 	}
 	decoded := make([]byte, 0, len(observed))
 	bitOffset := 0
 	dataEnd := len(observed)
 	for position, token := range observed {
-		candidates, err := c.candidates(ctx, contextTokens, observed[:position])
+		candidates, err := c.candidates(ctx, st)
 		if err != nil {
 			return nil, err
 		}
-		bucket := -1
-		for i, candidate := range candidates {
-			if candidate.ID == token {
-				bucket = i
-				break
-			}
-		}
+		bucket := findCandidate(candidates, token)
 		if bucket < 0 {
-			return nil, fmt.Errorf("token %d is outside the top-%d candidate set at generated position %d", token, c.cfg.TopN, len(contextTokens))
+			return nil, fmt.Errorf("token %d is outside the top-%d candidate set at generated position %d", token, c.cfg.TopN, len(st.context))
 		}
 		if c.cfg.Coding == "huffman" {
 			tree, err := buildHuffman(candidates, c.cfg.Temperature)
@@ -401,7 +464,7 @@ func (c *GenerativeCodec) Decode(ctx context.Context, text string) ([]byte, erro
 				bitOffset++
 			}
 		}
-		contextTokens = append(contextTokens, token)
+		st.push(candidates[bucket])
 		if bitOffset >= 8 {
 			headerBytes, declaredBytes, ready, frameErr := declaredFrame(decoded)
 			if frameErr != nil {
@@ -425,18 +488,8 @@ func (c *GenerativeCodec) Decode(ctx context.Context, text string) ([]byte, erro
 			}
 		}
 	}
-	if len(observed)-dataEnd > c.cfg.FinishTokens {
-		return nil, errors.New("generated text has too many finishing tokens")
-	}
-	for finishIndex, token := range observed[dataEnd:] {
-		candidates, err := c.candidates(ctx, contextTokens, observed[:dataEnd+finishIndex])
-		if err != nil {
-			return nil, err
-		}
-		if token != candidates[0].ID {
-			return nil, errors.New("generated text has an invalid finishing token")
-		}
-		contextTokens = append(contextTokens, token)
+	if err := c.verifyFinish(ctx, st, observed[dataEnd:]); err != nil {
+		return nil, err
 	}
 	headerBytes, want, ready, err := declaredFrame(decoded)
 	if err != nil {
@@ -466,6 +519,25 @@ func (c *GenerativeCodec) Decode(ctx context.Context, text string) ([]byte, erro
 	return append([]byte(nil), decoded[headerBytes:headerBytes+want]...), nil
 }
 
+// verifyFinish checks that the tokens after the data are the greedy choices
+// the encoder appends to end the sentence.
+func (c *GenerativeCodec) verifyFinish(ctx context.Context, st *carrierState, finishing []int) error {
+	if len(finishing) > c.cfg.FinishTokens {
+		return errors.New("generated text has too many finishing tokens")
+	}
+	for _, token := range finishing {
+		candidates, err := c.candidates(ctx, st)
+		if err != nil {
+			return err
+		}
+		if token != candidates[0].ID {
+			return errors.New("generated text has an invalid finishing token")
+		}
+		st.push(candidates[0])
+	}
+	return nil
+}
+
 // DecodeUnframedCandidates recovers the small set of whole-byte payloads that
 // could have ended at the observed arithmetic token boundaries. The caller
 // must use authentication to select one; no unauthenticated candidate is safe
@@ -481,28 +553,22 @@ func (c *GenerativeCodec) DecodeUnframedCandidates(ctx context.Context, text str
 	if err != nil {
 		return nil, fmt.Errorf("tokenize generated text: %w", err)
 	}
-	contextTokens, err := c.model.Tokenize(ctx, c.cfg.Prompt)
+	prompt, err := c.model.Tokenize(ctx, c.cfg.Prompt)
 	if err != nil {
 		return nil, fmt.Errorf("tokenize prompt: %w", err)
 	}
+	st := newCarrierState(prompt)
 	decoded := make([]byte, 0, len(observed))
 	bitOffset := 0
 	encoder := newArithmeticEncoder(func(bit int) { decoded = appendBit(decoded, bitOffset, bit); bitOffset++ })
 	offsets := make([]int, len(observed)+1)
 	greedy := make([]bool, len(observed))
-	visible := make([]int, 0, len(observed))
 	for position, token := range observed {
-		candidates, err := c.candidates(ctx, contextTokens, visible)
+		candidates, err := c.candidates(ctx, st)
 		if err != nil {
 			return nil, err
 		}
-		symbol := -1
-		for i, candidate := range candidates {
-			if candidate.ID == token {
-				symbol = i
-				break
-			}
-		}
+		symbol := findCandidate(candidates, token)
 		if symbol < 0 {
 			return nil, fmt.Errorf("token %d is outside the arithmetic candidate set", token)
 		}
@@ -512,29 +578,35 @@ func (c *GenerativeCodec) DecodeUnframedCandidates(ctx context.Context, text str
 		}
 		encoder.symbol(symbol, frequencies)
 		greedy[position] = symbol == 0
-		contextTokens = append(contextTokens, token)
-		visible = append(visible, token)
+		st.push(candidates[symbol])
 		offsets[position+1] = bitOffset
 	}
+	return unframedPayloads(decoded, offsets, greedy, len(observed)-c.cfg.FinishTokens)
+}
 
-	suffixGreedy := make([]bool, len(observed)+1)
-	suffixGreedy[len(observed)] = true
-	for i := len(observed) - 1; i >= 0; i-- {
+// unframedPayloads lists the whole-byte payloads that could end at a token
+// boundary at or after firstEnd, given that every later token is greedy.
+func unframedPayloads(decoded []byte, offsets []int, greedy []bool, firstEnd int) ([][]byte, error) {
+	count := len(greedy)
+	suffixGreedy := make([]bool, count+1)
+	suffixGreedy[count] = true
+	for i := count - 1; i >= 0; i-- {
 		suffixGreedy[i] = greedy[i] && suffixGreedy[i+1]
 	}
-	firstEnd := len(observed) - c.cfg.FinishTokens
 	if firstEnd < 0 {
 		firstEnd = 0
 	}
 	seen := make(map[string]struct{})
 	var payloads [][]byte
-	for dataEnd := firstEnd; dataEnd <= len(observed); dataEnd++ {
+	for dataEnd := firstEnd; dataEnd <= count; dataEnd++ {
 		if !suffixGreedy[dataEnd] {
 			continue
 		}
 		if dataEnd == 0 {
-			payloads = append(payloads, []byte{})
-			seen[""] = struct{}{}
+			if _, duplicate := seen[""]; !duplicate {
+				payloads = append(payloads, []byte{})
+				seen[""] = struct{}{}
+			}
 			continue
 		}
 		previousBits := offsets[dataEnd-1]
@@ -570,25 +642,17 @@ func (c *GenerativeCodec) DecodeUnframedCandidates(ctx context.Context, text str
 	return payloads, nil
 }
 
-func (c *GenerativeCodec) decodeArithmetic(ctx context.Context, observed, contextTokens []int) ([]byte, error) {
+func (c *GenerativeCodec) decodeArithmetic(ctx context.Context, observed []int, st *carrierState) ([]byte, error) {
 	decoded := make([]byte, 0, len(observed))
 	bitOffset := 0
 	encoder := newArithmeticEncoder(func(bit int) { decoded = appendBit(decoded, bitOffset, bit); bitOffset++ })
 	dataEnd := -1
-	visible := make([]int, 0, len(observed))
-	sinceRefresh := 0
 	for position, token := range observed {
-		candidates, err := c.candidates(ctx, contextTokens, visible)
+		candidates, err := c.candidates(ctx, st)
 		if err != nil {
 			return nil, err
 		}
-		symbol := -1
-		for i, candidate := range candidates {
-			if candidate.ID == token {
-				symbol = i
-				break
-			}
-		}
+		symbol := findCandidate(candidates, token)
 		if symbol < 0 {
 			return nil, fmt.Errorf("token %d is outside the arithmetic candidate set", token)
 		}
@@ -597,9 +661,7 @@ func (c *GenerativeCodec) decodeArithmetic(ctx context.Context, observed, contex
 			return nil, err
 		}
 		encoder.symbol(symbol, frequencies)
-		contextTokens = append(contextTokens, token)
-		visible = append(visible, token)
-		sinceRefresh++
+		st.push(candidates[symbol])
 		if bitOffset >= 8 {
 			headerBytes, want, ready, frameErr := declaredFrame(decoded)
 			if frameErr != nil {
@@ -613,12 +675,12 @@ func (c *GenerativeCodec) decodeArithmetic(ctx context.Context, observed, contex
 				}
 			}
 		}
-		if c.cfg.RefreshSentences && sentenceEnded(candidates[symbol].Text, sinceRefresh) {
-			contextTokens, err = c.refreshedContext(ctx, visible)
+		if c.cfg.RefreshSentences && sentenceEnded(candidates[symbol].Text, st.sinceRefresh) {
+			st.context, err = c.refreshedContext(ctx, st.visible)
 			if err != nil {
 				return nil, err
 			}
-			sinceRefresh = 0
+			st.sinceRefresh = 0
 		}
 	}
 	if dataEnd < 0 {
@@ -635,18 +697,8 @@ func (c *GenerativeCodec) decodeArithmetic(ctx context.Context, observed, contex
 	if bitOffset < wantBits || len(decoded) < headerBytes+want {
 		return nil, errors.New("generated text contains a truncated arithmetic frame")
 	}
-	if len(observed)-dataEnd > c.cfg.FinishTokens {
-		return nil, errors.New("generated text has too many finishing tokens")
-	}
-	for finishIndex, token := range observed[dataEnd:] {
-		candidates, err := c.candidates(ctx, contextTokens, observed[:dataEnd+finishIndex])
-		if err != nil {
-			return nil, err
-		}
-		if token != candidates[0].ID {
-			return nil, errors.New("generated text has an invalid finishing token")
-		}
-		contextTokens = append(contextTokens, token)
+	if err := c.verifyFinish(ctx, st, observed[dataEnd:]); err != nil {
+		return nil, err
 	}
 	return append([]byte(nil), decoded[headerBytes:headerBytes+want]...), nil
 }
@@ -693,15 +745,6 @@ func appendBit(dst []byte, offset, bit int) []byte {
 		dst[offset/8] |= 1 << uint(7-offset%8)
 	}
 	return dst
-}
-
-func (c *GenerativeCodec) candidates(ctx context.Context, tokens, visibleTokens []int) ([]TokenCandidate, error) {
-	var masks []string
-	if c.cfg.StrictStyle {
-		masks = append(masks, "style")
-	}
-	result, err := c.next(ctx, NextRequest{Tokens: tokens, Visible: visibleTokens, TopN: c.cfg.TopN, Masks: masks, EndToken: -1})
-	return result.Candidates, err
 }
 
 // next returns exactly req.TopN candidates, best first, none of which is

@@ -156,8 +156,10 @@ func (c *ConversationChain) Send(ctx context.Context, from string, plaintext []b
 	if err != nil {
 		return ChainRecord{}, err
 	}
-	trialCount := codec.Config().CarrierTrials
+	cfg := codec.Config()
+	trialCount := cfg.CarrierTrials
 	var options []carrierOption
+	var rejections []string
 	var lastErr error
 	for trial := 0; trial < trialCount; trial++ {
 		sealed, err := c.sealTrial(from, record.Index, record.SenderSequence, trial, plaintext)
@@ -173,38 +175,37 @@ func (c *ConversationChain) Send(ctx context.Context, from string, plaintext []b
 		}
 		if err != nil {
 			lastErr = err
-			if strings.Contains(err.Error(), "tokenizer cannot losslessly represent") {
+			if errors.Is(err, errNotTransportSafe) {
 				continue
 			}
 			return ChainRecord{}, err
 		}
-		human := humanWrittenCarrier(carrier)
+		rejection := carrierRejection(carrier, cfg.MaxQuestions)
 		semanticMargin := math.Inf(1)
-		if codec.Config().SemanticJudge {
+		if cfg.SemanticJudge {
 			semanticMargin = math.Inf(-1)
 		}
-		if human && codec.Config().SemanticJudge {
+		if rejection == "" && cfg.SemanticJudge {
 			_, semanticMargin, err = semanticHumanWritten(ctx, c.model, carrier)
 			if err != nil {
 				return ChainRecord{}, fmt.Errorf("judge generated carrier: %w", err)
 			}
-			human = semanticMargin >= codec.Config().SemanticThreshold
+			if semanticMargin < cfg.SemanticThreshold {
+				rejection = fmt.Sprintf("semantic judge margin %.3f is below %.3f", semanticMargin, cfg.SemanticThreshold)
+			}
 		}
-		options = append(options, carrierOption{text: carrier, metrics: metrics, human: human, semanticMargin: semanticMargin})
+		if rejection != "" {
+			rejections = append(rejections, rejection)
+		}
+		options = append(options, carrierOption{text: carrier, metrics: metrics, human: rejection == "", semanticMargin: semanticMargin})
 	}
-	best := selectCarrier(options, codec.Config().StrictStyle, codec.Config().NaturalnessSlack)
+	best := selectCarrier(options, cfg.StrictStyle, cfg.NaturalnessSlack)
 	if best == "" {
-		if lastErr != nil {
+		if len(options) == 0 && lastErr != nil {
 			return ChainRecord{}, fmt.Errorf("could not produce a transport-safe carrier after %d trials: %w", trialCount, lastErr)
 		}
-		if len(options) != 0 {
-			bestMargin := math.Inf(-1)
-			for _, option := range options {
-				if option.semanticMargin > bestMargin {
-					bestMargin = option.semanticMargin
-				}
-			}
-			return ChainRecord{}, fmt.Errorf("none of %d carrier trials passed the human-writing checks (best semantic YES-NO margin %.3f)", trialCount, bestMargin)
+		if len(rejections) != 0 {
+			return ChainRecord{}, fmt.Errorf("none of %d carrier trials passed the human-writing checks (%s); try a shorter message or more carrier_trials", trialCount, strings.Join(rejections, "; "))
 		}
 		return ChainRecord{}, fmt.Errorf("none of %d carrier trials produced a carrier", trialCount)
 	}
@@ -482,38 +483,55 @@ func validateSender(from string) error {
 	return nil
 }
 
-// humanWrittenCarrier is deliberately conservative and deterministic. It
-// rejects conspicuous generation failures while leaving grammar decisions to
-// the language model. Selection among passing trials is then purely by visible
-// character count.
-func humanWrittenCarrier(text string) bool {
+// humanWrittenCarrier applies the human-writing checks with the historical
+// limit of four questions.
+func humanWrittenCarrier(text string) bool { return carrierRejection(text, 4) == "" }
+
+// carrierRejection is deliberately conservative and deterministic. It rejects
+// conspicuous generation failures while leaving grammar decisions to the
+// language model, and names the rule a carrier broke ("" when it passes).
+// Selection among passing trials is then by length within a naturalness band.
+func carrierRejection(text string, maxQuestions int) string {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || !endsSentence(trimmed) || strings.Count(trimmed, "?") > 4 {
-		return false
+	if trimmed == "" {
+		return "empty carrier"
 	}
-	if strings.ContainsAny(trimmed, "\r\n\t") || strings.Contains(trimmed, "  ") {
-		return false
+	if !endsSentence(trimmed) {
+		return "does not end with a full sentence"
+	}
+	limit := maxQuestions
+	if limit < 0 {
+		limit = 4
+	}
+	if questions := strings.Count(trimmed, "?"); questions > limit {
+		return fmt.Sprintf("%d questions, limit %d", questions, limit)
+	}
+	if strings.ContainsAny(trimmed, "\r\n\t") {
+		return "contains a line break or tab"
+	}
+	if strings.Contains(trimmed, "  ") {
+		return "contains a double space"
 	}
 	words := strings.Fields(strings.ToLower(trimmed))
 	if len(words) < 3 {
-		return false
+		return "fewer than three words"
 	}
 	normalized := make([]string, len(words))
 	for i, word := range words {
 		normalized[i] = strings.Trim(word, ".,!?;:'\"")
 		if i > 0 && normalized[i] != "" && normalized[i] == normalized[i-1] {
-			return false
+			return fmt.Sprintf("repeats the word %q", normalized[i])
 		}
 	}
 	seen := make(map[string]struct{}, len(words))
 	for i := 0; i+3 < len(normalized); i++ {
 		gram := strings.Join(normalized[i:i+4], " ")
 		if _, duplicate := seen[gram]; duplicate {
-			return false
+			return fmt.Sprintf("repeats the phrase %q", gram)
 		}
 		seen[gram] = struct{}{}
 	}
-	return true
+	return ""
 }
 
 func semanticHumanWritten(ctx context.Context, model LanguageModel, text string) (bool, float64, error) {

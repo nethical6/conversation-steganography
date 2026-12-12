@@ -412,6 +412,22 @@ func TestHumanWrittenCarrierGate(t *testing.T) {
 	}
 }
 
+func TestCarrierRejectionNamesTheRule(t *testing.T) {
+	cases := map[string]string{
+		"That sounds good. What about you?":          "",
+		"What? Why? How?":                            "3 questions, limit 2",
+		"This is is broken.":                         `repeats the word "is"`,
+		"unfinished thought":                         "does not end with a full sentence",
+		"one two three four and one two three four.": `repeats the phrase "one two three four"`,
+		"Fine.": "fewer than three words",
+	}
+	for text, want := range cases {
+		if got := carrierRejection(text, 2); got != want {
+			t.Errorf("carrierRejection(%q) = %q; want %q", text, got, want)
+		}
+	}
+}
+
 func TestSemanticHumanWritingJudge(t *testing.T) {
 	ctx := context.Background()
 	approved, margin, err := semanticHumanWritten(ctx, judgeModel{fakeModel{"judge"}, true}, "I finally made it home, and the rain was ridiculous.")
