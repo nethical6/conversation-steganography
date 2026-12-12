@@ -52,9 +52,8 @@ func authenticationHypotheses(candidateCount, trials int) (int, error) {
 	if candidateCount < 1 || trials < 1 {
 		return 0, errors.New("authentication search dimensions must be positive")
 	}
-	// Each boundary candidate tries every detached mode and trial, then the
-	// inline-mode legacy form and the former GCM form.
-	perCandidate := trials*(len(packingModes())+1) + 1
+	// Each boundary candidate tries every detached packing mode and trial.
+	perCandidate := trials * len(packingModes())
 	if candidateCount > maxAuthenticationHypotheses/perCandidate {
 		return 0, fmt.Errorf("authentication search would exceed %d hypotheses", maxAuthenticationHypotheses)
 	}
@@ -65,7 +64,7 @@ func effectiveAuthenticationBits(hypotheses int) float64 {
 	if hypotheses < 1 {
 		return 0
 	}
-	return 128 - math.Log2(float64(hypotheses))
+	return 8*chainTagSize - math.Log2(float64(hypotheses))
 }
 
 func (c *ConversationChain) EncodingBudget(plaintext []byte) (EncodingBudget, error) {
@@ -73,7 +72,7 @@ func (c *ConversationChain) EncodingBudget(plaintext []byte) (EncodingBudget, er
 	if err != nil {
 		return EncodingBudget{}, err
 	}
-	authenticationBytes := sivTagSize
+	authenticationBytes := chainTagSize
 	frameLengthBytes := 0
 	trials := c.baseConfig.CarrierTrials
 	if trials == 0 {
@@ -321,8 +320,7 @@ func (c *ConversationChain) Receive(ctx context.Context, from, encrypted string)
 				}
 			}
 		}
-	}
-	if !accepted {
+	} else {
 		var sealed []byte
 		sealed, err = codec.Decode(ctx, encrypted)
 		if err == nil {
@@ -409,7 +407,7 @@ func (c *ConversationChain) sealTrial(from string, index, sequence uint64, trial
 	if err != nil {
 		return nil, fmt.Errorf("pack chained message: %w", err)
 	}
-	return sealSIV(c.key, c.trialModeAAD(from, index, sequence, trial, mode), packed)
+	return sealSIVTag(c.key, c.trialModeAAD(from, index, sequence, trial, mode), packed, chainTagSize)
 }
 
 func (c *ConversationChain) open(from string, index, sequence uint64, sealed []byte) ([]byte, error) {
@@ -417,46 +415,20 @@ func (c *ConversationChain) open(from string, index, sequence uint64, sealed []b
 }
 
 func (c *ConversationChain) openTrials(from string, index, sequence uint64, sealed []byte, trials int) ([]byte, error) {
-	var packed []byte
-	var err error
 	for trial := 0; trial < trials; trial++ {
 		for _, mode := range packingModes() {
-			var body []byte
-			body, err = openSIV(c.key, c.trialModeAAD(from, index, sequence, trial, mode), sealed)
-			if err == nil {
-				packed = append([]byte{mode}, body...)
-				break
+			body, err := openSIVTag(c.key, c.trialModeAAD(from, index, sequence, trial, mode), sealed, chainTagSize)
+			if err != nil {
+				continue
 			}
-		}
-		if packed != nil {
-			break
-		}
-	}
-	if err != nil {
-		// Decode records made by the inline-packing-mode SIV format.
-		for trial := 0; trial < trials; trial++ {
-			packed, err = openSIV(c.key, c.trialAAD(from, index, sequence, trial), sealed)
-			if err == nil {
-				break
+			plaintext, err := unpackMessageWithDictionary(append([]byte{mode}, body...), c.compressionDictionary())
+			if err != nil {
+				return nil, fmt.Errorf("unpack chained message: %w", err)
 			}
+			return plaintext, nil
 		}
 	}
-	if err != nil {
-		// Decode records created by the former nonce-bearing AES-GCM format.
-		aead, legacyErr := newAEAD(c.key)
-		if legacyErr != nil || len(sealed) < aead.NonceSize()+aead.Overhead() {
-			return nil, errors.New("chained carrier authentication failed")
-		}
-		packed, legacyErr = aead.Open(nil, sealed[:aead.NonceSize()], sealed[aead.NonceSize():], c.aad(from, index, sequence))
-		if legacyErr != nil {
-			return nil, errors.New("chained carrier authentication failed")
-		}
-	}
-	plaintext, err := unpackMessageWithDictionary(packed, c.compressionDictionary())
-	if err != nil {
-		return nil, fmt.Errorf("unpack chained message: %w", err)
-	}
-	return plaintext, nil
+	return nil, errors.New("chained carrier authentication failed")
 }
 
 const maxConversationDictionary = 32 << 10

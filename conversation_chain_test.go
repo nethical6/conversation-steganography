@@ -54,7 +54,7 @@ func TestEncodingBudgetContainsOnlyRequiredFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if budget.PlaintextBytes != len(message) || budget.AuthenticationBytes != 16 || budget.FrameLengthBytes != 0 || budget.TerminationBytes != 0 {
+	if budget.PlaintextBytes != len(message) || budget.AuthenticationBytes != chainTagSize || budget.FrameLengthBytes != 0 || budget.TerminationBytes != 0 {
 		t.Fatalf("unexpected budget: %#v", budget)
 	}
 	if budget.TotalHiddenBytes != budget.PackedBytes+budget.AuthenticationBytes+budget.FrameLengthBytes+budget.TerminationBytes {
@@ -73,10 +73,10 @@ func TestShortChatEncodingBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if budget.PackedBytes != 0 || budget.AuthenticationBytes != sivTagSize || budget.FrameLengthBytes != 0 || budget.TerminationBytes != 0 || budget.TotalHiddenBytes != sivTagSize {
+	if budget.PackedBytes != 0 || budget.AuthenticationBytes != chainTagSize || budget.FrameLengthBytes != 0 || budget.TerminationBytes != 0 || budget.TotalHiddenBytes != chainTagSize {
 		t.Fatalf("unexpected compact budget: %#v", budget)
 	}
-	if budget.BaselineAuthenticationHypotheses != 8*(len(packingModes())+1)+1 || budget.BaselineAuthenticationBits < 118 {
+	if budget.BaselineAuthenticationHypotheses != 8*len(packingModes()) || budget.BaselineAuthenticationBits < 54 {
 		t.Fatalf("phrase authentication fell below its bound: %#v", budget)
 	}
 }
@@ -89,7 +89,7 @@ func TestDenseConnectiveEncodingBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if budget.PackedBytes != 7 || budget.AuthenticationBytes != 16 || budget.FrameLengthBytes != 0 || budget.TotalHiddenBytes != 23 {
+	if budget.PackedBytes != 7 || budget.AuthenticationBytes != chainTagSize || budget.FrameLengthBytes != 0 || budget.TotalHiddenBytes != 7+chainTagSize {
 		t.Fatalf("unexpected dense budget: %#v", budget)
 	}
 }
@@ -235,12 +235,12 @@ func TestAuthenticationHypothesisSecurityBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := 8*(len(packingModes())+1) + 1
+	want := 8 * len(packingModes())
 	if hypotheses != want {
 		t.Fatalf("got %d hypotheses; want %d", hypotheses, want)
 	}
 	bits := effectiveAuthenticationBits(hypotheses)
-	if bits < 118 || bits >= 128 {
+	if bits < 54 || bits >= 64 {
 		t.Fatalf("unexpected effective authentication strength %.3f bits", bits)
 	}
 	maximumCandidates := maxAuthenticationHypotheses / hypotheses
@@ -250,8 +250,8 @@ func TestAuthenticationHypothesisSecurityBound(t *testing.T) {
 	if _, err := authenticationHypotheses(maximumCandidates+1, 8); err == nil {
 		t.Fatal("oversized authentication search accepted")
 	}
-	if floor := effectiveAuthenticationBits(maxAuthenticationHypotheses + hypotheses); floor < 112 {
-		t.Fatalf("configured search floor fell below 112 bits: %.3f", floor)
+	if floor := effectiveAuthenticationBits(maxAuthenticationHypotheses + hypotheses); floor < 48 {
+		t.Fatalf("configured search floor fell below 48 bits: %.3f", floor)
 	}
 }
 
@@ -266,54 +266,14 @@ func TestPackingModeIsAuthenticatedWithoutPayloadByte(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(body) != 0 || len(sealed) != sivTagSize {
+	if len(body) != 0 || len(sealed) != chainTagSize {
 		t.Fatalf("mode consumed payload space: mode=%d body=%d sealed=%d", mode, len(body), len(sealed))
 	}
 	wrongMode := mode + 1
-	if _, err := openSIV(chain.key, chain.trialModeAAD("bob", 0, 0, 0, wrongMode), sealed); err == nil {
+	if _, err := openSIVTag(chain.key, chain.trialModeAAD("bob", 0, 0, 0, wrongMode), sealed, chainTagSize); err == nil {
 		t.Fatal("detached packing mode was not authenticated")
 	}
 	got, err := chain.openTrials("bob", 0, 0, sealed, 1)
-	if err != nil || !reflect.DeepEqual(got, plaintext) {
-		t.Fatalf("got %q, %v", got, err)
-	}
-}
-
-func TestInlinePackingModeSIVCompatibility(t *testing.T) {
-	chain := newTestChain(t, "inline-mode-compatibility")
-	plaintext := []byte("older packed record")
-	packed, err := packMessage(plaintext)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sealed, err := sealSIV(chain.key, chain.trialAAD("bob", 0, 0, 0), packed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := chain.openTrials("bob", 0, 0, sealed, 1)
-	if err != nil || !reflect.DeepEqual(got, plaintext) {
-		t.Fatalf("got %q, %v", got, err)
-	}
-}
-
-func TestFramedGenerativeCarrierCompatibility(t *testing.T) {
-	ctx := context.Background()
-	sender := newTestChain(t, "framed-carrier-compatibility")
-	receiver := newTestChain(t, "framed-carrier-compatibility")
-	plaintext := []byte("legacy framed carrier")
-	sealed, err := sender.sealTrial("bob", 0, 0, 0, plaintext)
-	if err != nil {
-		t.Fatal(err)
-	}
-	codec, err := NewGenerativeCodec(sender.model, sender.messageConfig("bob"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	carrier, err := codec.Encode(ctx, sealed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _, err := receiver.Receive(ctx, "bob", carrier)
 	if err != nil || !reflect.DeepEqual(got, plaintext) {
 		t.Fatalf("got %q, %v", got, err)
 	}

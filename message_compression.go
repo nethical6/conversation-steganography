@@ -232,8 +232,7 @@ func unpackMessageWithDictionary(packed, dynamicDictionary []byte) ([]byte, erro
 		return []byte(commonMessages[int(packed[0])-messagePhraseBase]), nil
 	}
 	if packed[0] != messageDeflate {
-		// Compatibility with records created before message packing existed.
-		return append([]byte(nil), packed...), nil
+		return nil, fmt.Errorf("unknown packing mode %d", packed[0])
 	}
 	return inflateMessage(packed[1:], chatDictionary)
 }

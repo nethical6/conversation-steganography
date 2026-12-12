@@ -58,6 +58,70 @@ func openSIV(key, aad, sealed []byte) ([]byte, error) {
 	return plaintext, nil
 }
 
+// chainTagSize is the authentication tag carried by every chat message.
+const chainTagSize = 8
+
+// sealSIVTag is AES-SIV with the synthetic IV truncated to tagSize bytes. Each
+// hidden byte costs about ten characters of cover text, so the eight bytes
+// this saves over the RFC 5297 tag shorten every message. Forging a message
+// still takes about 2^(8*tagSize) attempts, each of which must be delivered
+// as a carrier and is rejected visibly. The CTR counter block is the tag
+// zero-padded to the AES block size. Keys and labels differ from sealSIV, so
+// the two constructions never share a key.
+func sealSIVTag(key, aad, plaintext []byte, tagSize int) ([]byte, error) {
+	if tagSize < 8 || tagSize > sivTagSize {
+		return nil, errors.New("invalid SIV tag size")
+	}
+	macKey := deriveSIVKey(key, "decalgo-aes-siv-tag-mac-v3")
+	encKey := deriveSIVKey(key, "decalgo-aes-siv-tag-enc-v3")
+	full, err := s2v(macKey, aad, plaintext)
+	if err != nil {
+		return nil, err
+	}
+	tag := full[:tagSize]
+	ciphertext, err := sivTagCTR(encKey, tag, plaintext)
+	if err != nil {
+		return nil, err
+	}
+	return append(append([]byte(nil), tag...), ciphertext...), nil
+}
+
+func openSIVTag(key, aad, sealed []byte, tagSize int) ([]byte, error) {
+	if tagSize < 8 || tagSize > sivTagSize {
+		return nil, errors.New("invalid SIV tag size")
+	}
+	if len(sealed) < tagSize {
+		return nil, errors.New("invalid SIV ciphertext")
+	}
+	macKey := deriveSIVKey(key, "decalgo-aes-siv-tag-mac-v3")
+	encKey := deriveSIVKey(key, "decalgo-aes-siv-tag-enc-v3")
+	tag := sealed[:tagSize]
+	plaintext, err := sivTagCTR(encKey, tag, sealed[tagSize:])
+	if err != nil {
+		return nil, err
+	}
+	want, err := s2v(macKey, aad, plaintext)
+	if err != nil {
+		return nil, err
+	}
+	if subtle.ConstantTimeCompare(tag, want[:tagSize]) != 1 {
+		return nil, errors.New("SIV authentication failed")
+	}
+	return plaintext, nil
+}
+
+func sivTagCTR(encKey, tag, input []byte) ([]byte, error) {
+	block, err := aes.NewCipher(encKey)
+	if err != nil {
+		return nil, err
+	}
+	iv := make([]byte, aes.BlockSize)
+	copy(iv, tag)
+	output := make([]byte, len(input))
+	cipher.NewCTR(block, iv).XORKeyStream(output, input)
+	return output, nil
+}
+
 func deriveSIVKey(key []byte, label string) []byte {
 	h := hmac.New(sha256.New, key)
 	h.Write([]byte(label))
