@@ -196,7 +196,7 @@ func packingModes() []byte {
 	for index := range commonMessages {
 		modes = append(modes, byte(messagePhraseBase+index))
 	}
-	return modes
+	return append(modes, messageModel)
 }
 
 func unpackMessage(packed []byte) ([]byte, error) {
@@ -230,6 +230,9 @@ func unpackMessageWithDictionary(packed, dynamicDictionary []byte) ([]byte, erro
 			return nil, errors.New("authenticated phrase mode contains unexpected body bytes")
 		}
 		return []byte(commonMessages[int(packed[0])-messagePhraseBase]), nil
+	}
+	if packed[0] == messageModel {
+		return nil, errors.New("model-compressed message needs the language model to unpack")
 	}
 	if packed[0] != messageDeflate {
 		return nil, fmt.Errorf("unknown packing mode %d", packed[0])

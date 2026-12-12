@@ -124,6 +124,29 @@ class Backend:
             response["end_score"] = end_score
         return response
 
+    def dist(self, request):
+        """Top-k tokens by raw score, the end token excluded, with the log of
+        the normalizer over the whole vocabulary and the end token's score.
+        Used to compress plaintext with the model; nothing is masked."""
+        ids = request["tokens"]
+        top_k = int(request["top_k"])
+        end = int(request["end_token"])
+        scores = self.scores(ids).astype(np.float64)
+        if end < 0 or end >= self.vocab_size:
+            raise ValueError("end token id out of range")
+        finite = scores[np.isfinite(scores)]
+        peak = finite.max()
+        lse = float(peak + np.log(np.exp(finite - peak).sum()))
+        end_score = float(scores[end])
+        scores[end] = -np.inf
+        top_k = min(top_k, self.vocab_size - 1)
+        if top_k < 1:
+            raise ValueError("top_k must be positive")
+        pool = np.argpartition(-scores, top_k - 1)[:top_k]
+        order = sorted(pool.tolist(), key=lambda i: (-scores[i], i))
+        candidates = [{"id": int(i), "score": float(scores[i])} for i in order]
+        return {"candidates": candidates, "lse": lse, "end_score": end_score}
+
     def serve(self):
         for line in sys.stdin:
             try:
@@ -146,6 +169,8 @@ class Backend:
                     reply()
                 elif op == "next":
                     reply(**self.next(request))
+                elif op == "dist":
+                    reply(**self.dist(request))
                 else:
                     raise ValueError("unknown operation: " + str(op))
             except Exception as exc:

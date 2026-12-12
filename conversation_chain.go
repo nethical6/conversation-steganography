@@ -30,6 +30,20 @@ type ConversationChain struct {
 	records      []ChainRecord
 	sequences    map[string]uint64
 	chain        [32]byte
+
+	compressor      *modelCompressor
+	compressorReady bool
+	lastPack        packResult
+}
+
+// packResult memoizes the packing of the latest plaintext, which costs a
+// model pass when the model compresses it.
+type packResult struct {
+	plaintext string
+	records   int
+	mode      byte
+	body      []byte
+	valid     bool
 }
 
 // EncodingBudget accounts for every bit embedded in a text carrier. Prompt,
@@ -67,8 +81,8 @@ func effectiveAuthenticationBits(hypotheses int) float64 {
 	return 8*chainTagSize - math.Log2(float64(hypotheses))
 }
 
-func (c *ConversationChain) EncodingBudget(plaintext []byte) (EncodingBudget, error) {
-	_, packed, err := packMessageDetached(plaintext, c.compressionDictionary())
+func (c *ConversationChain) EncodingBudget(ctx context.Context, plaintext []byte) (EncodingBudget, error) {
+	_, packed, err := c.pack(ctx, plaintext)
 	if err != nil {
 		return EncodingBudget{}, err
 	}
@@ -112,6 +126,10 @@ func NewConversationChain(model LanguageModel, key []byte, conversation string, 
 
 const defaultHistoryMessages = 6
 
+// llamaCompressionPrompt frames a plaintext as a casual message so the model
+// predicts it well. Both peers must use the same prompt.
+const llamaCompressionPrompt = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCasual text messages between two close friends.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n"
+
 // usesLlamaChatFormat reports whether prompts follow the Llama 3 chat
 // template. ChainSystem prompts always do; see messageConfig.
 func usesLlamaChatFormat(cfg GenerativeConfig) bool {
@@ -121,6 +139,19 @@ func usesLlamaChatFormat(cfg GenerativeConfig) bool {
 // withChainDefaults fills in the conversation protocol's defaults for
 // settings a configuration leaves empty.
 func withChainDefaults(cfg GenerativeConfig) GenerativeConfig {
+	if cfg.CompressionPrompt == "" {
+		if usesLlamaChatFormat(cfg) {
+			cfg.CompressionPrompt = llamaCompressionPrompt
+			if cfg.CompressionEnd == "" {
+				cfg.CompressionEnd = "<|eot_id|>"
+			}
+		} else {
+			cfg.CompressionPrompt = "Text message:\n"
+			if cfg.CompressionEnd == "" {
+				cfg.CompressionEnd = "\n"
+			}
+		}
+	}
 	if cfg.HistoryMessages == 0 {
 		cfg.HistoryMessages = defaultHistoryMessages
 	}
@@ -184,12 +215,16 @@ func (c *ConversationChain) Send(ctx context.Context, from string, plaintext []b
 		return ChainRecord{}, err
 	}
 	cfg := codec.Config()
+	mode, packed, err := c.pack(ctx, plaintext)
+	if err != nil {
+		return ChainRecord{}, err
+	}
 	trialCount := cfg.CarrierTrials
 	var options []carrierOption
 	var rejections []string
 	var lastErr error
 	for trial := 0; trial < trialCount; trial++ {
-		sealed, err := c.sealTrial(from, record.Index, record.SenderSequence, trial, plaintext)
+		sealed, err := c.sealTrial(from, record.Index, record.SenderSequence, trial, mode, packed)
 		if err != nil {
 			return ChainRecord{}, err
 		}
@@ -313,7 +348,7 @@ func (c *ConversationChain) Receive(ctx context.Context, from, encrypted string)
 				return nil, ChainRecord{}, searchErr
 			}
 			for _, sealed := range candidates {
-				plaintext, err = c.openTrials(from, record.Index, record.SenderSequence, sealed, codec.Config().CarrierTrials)
+				plaintext, err = c.openTrials(ctx, from, record.Index, record.SenderSequence, sealed, codec.Config().CarrierTrials)
 				if err == nil {
 					accepted = true
 					break
@@ -324,7 +359,7 @@ func (c *ConversationChain) Receive(ctx context.Context, from, encrypted string)
 		var sealed []byte
 		sealed, err = codec.Decode(ctx, encrypted)
 		if err == nil {
-			plaintext, err = c.openTrials(from, record.Index, record.SenderSequence, sealed, codec.Config().CarrierTrials)
+			plaintext, err = c.openTrials(ctx, from, record.Index, record.SenderSequence, sealed, codec.Config().CarrierTrials)
 			accepted = err == nil
 		}
 	}
@@ -398,30 +433,74 @@ func (c *ConversationChain) commit(record ChainRecord) {
 	c.sequences[record.From]++
 }
 
-func (c *ConversationChain) seal(from string, index, sequence uint64, plaintext []byte) ([]byte, error) {
-	return c.sealTrial(from, index, sequence, 0, plaintext)
-}
-
-func (c *ConversationChain) sealTrial(from string, index, sequence uint64, trial int, plaintext []byte) ([]byte, error) {
-	mode, packed, err := packMessageDetached(plaintext, c.compressionDictionary())
-	if err != nil {
-		return nil, fmt.Errorf("pack chained message: %w", err)
+// pack chooses the smallest packing of plaintext: the static packers, or the
+// language model when it can compress and does better.
+func (c *ConversationChain) pack(ctx context.Context, plaintext []byte) (byte, []byte, error) {
+	if memo := c.lastPack; memo.valid && memo.records == len(c.records) && memo.plaintext == string(plaintext) {
+		return memo.mode, append([]byte(nil), memo.body...), nil
 	}
-	return sealSIVTag(c.key, c.trialModeAAD(from, index, sequence, trial, mode), packed, chainTagSize)
+	mode, body, err := packMessageDetached(plaintext, c.compressionDictionary())
+	if err != nil {
+		return 0, nil, fmt.Errorf("pack chained message: %w", err)
+	}
+	// A body of two bytes or less is a common phrase or close to it, which
+	// the model cannot beat; skip the model pass.
+	if len(body) > 2 {
+		compressor, err := c.modelCompressor(ctx)
+		if err != nil {
+			return 0, nil, err
+		}
+		if compressor != nil {
+			compressed, ok, err := compressor.compress(ctx, plaintext)
+			if err != nil {
+				return 0, nil, fmt.Errorf("compress message with the model: %w", err)
+			}
+			if ok && len(compressed) < len(body) {
+				mode, body = messageModel, compressed
+			}
+		}
+	}
+	c.lastPack = packResult{plaintext: string(plaintext), records: len(c.records), mode: mode, body: append([]byte(nil), body...), valid: true}
+	return mode, body, nil
 }
 
-func (c *ConversationChain) open(from string, index, sequence uint64, sealed []byte) ([]byte, error) {
-	return c.openTrials(from, index, sequence, sealed, 1)
+func (c *ConversationChain) modelCompressor(ctx context.Context) (*modelCompressor, error) {
+	if !c.compressorReady {
+		compressor, err := newModelCompressor(ctx, c.model, c.baseConfig.CompressionPrompt, c.baseConfig.CompressionEnd)
+		if err != nil {
+			return nil, err
+		}
+		c.compressor, c.compressorReady = compressor, true
+	}
+	return c.compressor, nil
 }
 
-func (c *ConversationChain) openTrials(from string, index, sequence uint64, sealed []byte, trials int) ([]byte, error) {
+func (c *ConversationChain) unpack(ctx context.Context, mode byte, body []byte) ([]byte, error) {
+	if mode != messageModel {
+		return unpackMessageWithDictionary(append([]byte{mode}, body...), c.compressionDictionary())
+	}
+	compressor, err := c.modelCompressor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if compressor == nil {
+		return nil, errors.New("message was compressed with a language model this configuration cannot use")
+	}
+	return compressor.decompress(ctx, body)
+}
+
+func (c *ConversationChain) sealTrial(from string, index, sequence uint64, trial int, mode byte, body []byte) ([]byte, error) {
+	return sealSIVTag(c.key, c.trialModeAAD(from, index, sequence, trial, mode), body, chainTagSize)
+}
+
+func (c *ConversationChain) openTrials(ctx context.Context, from string, index, sequence uint64, sealed []byte, trials int) ([]byte, error) {
 	for trial := 0; trial < trials; trial++ {
 		for _, mode := range packingModes() {
 			body, err := openSIVTag(c.key, c.trialModeAAD(from, index, sequence, trial, mode), sealed, chainTagSize)
 			if err != nil {
 				continue
 			}
-			plaintext, err := unpackMessageWithDictionary(append([]byte{mode}, body...), c.compressionDictionary())
+			plaintext, err := c.unpack(ctx, mode, body)
 			if err != nil {
 				return nil, fmt.Errorf("unpack chained message: %w", err)
 			}

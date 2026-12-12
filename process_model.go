@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -33,6 +34,8 @@ type modelRequest struct {
 	TopN          int      `json:"top_n,omitempty"`
 	Masks         []string `json:"masks,omitempty"`
 	EndTokens     []int    `json:"end_tokens,omitempty"`
+	TopK          int      `json:"top_k,omitempty"`
+	EndToken      *int     `json:"end_token,omitempty"`
 	Name          string   `json:"name,omitempty"`
 	IDs           []int    `json:"ids,omitempty"`
 }
@@ -125,6 +128,21 @@ func (m *ProcessModel) Next(ctx context.Context, tokens []int, topN int) ([]Toke
 func (m *ProcessModel) NextCopySafe(ctx context.Context, tokens, visibleTokens []int, topN int) ([]TokenCandidate, error) {
 	r, err := m.callContext(ctx, modelRequest{Op: "next", Tokens: tokens, VisibleTokens: visibleTokens, TopN: topN})
 	return r.Candidates, err
+}
+
+// Distribution returns the topK most likely next tokens with raw scores, the
+// end token excluded, the log normalizer over the whole vocabulary, and the
+// end token's raw score.
+func (m *ProcessModel) Distribution(ctx context.Context, tokens []int, topK, endToken int) (Distribution, error) {
+	end := endToken
+	r, err := m.callContext(ctx, modelRequest{Op: "dist", Tokens: tokens, TopK: topK, EndToken: &end})
+	if err != nil {
+		return Distribution{}, err
+	}
+	if r.EndScore == nil {
+		return Distribution{}, errors.New("model distribution has no end score")
+	}
+	return Distribution{Candidates: r.Candidates, LogSumExp: r.LogSumExp, EndScore: *r.EndScore}, nil
 }
 
 // VocabularySize reports how many token ids the backend's tokenizer defines.

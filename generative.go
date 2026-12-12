@@ -84,8 +84,15 @@ type GenerativeConfig struct {
 	// no longer cost context, so long chats keep working on models with a
 	// short context window and every message costs the same time. Zero means
 	// 6; a negative value keeps the whole history.
-	HistoryMessages  int
-	ModelFingerprint string
+	HistoryMessages int
+	// CompressionPrompt and CompressionEnd let a conversation chain compress
+	// plaintext with the model before hiding it: the message is coded as
+	// model tokens after the prompt, ended by the single token
+	// CompressionEnd. Chains fill in defaults for the prompt format; the
+	// codec itself does not use them.
+	CompressionPrompt string
+	CompressionEnd    string
+	ModelFingerprint  string
 	// TokenCallback is called with each generated token's text as it is
 	// selected, providing real-time streaming of the carrier generation.
 	TokenCallback func(string)
