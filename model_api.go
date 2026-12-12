@@ -3,6 +3,8 @@ package conversationstenography
 import (
 	"context"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // NextRequest asks a backend for the TopN best next-token candidates.
@@ -15,8 +17,9 @@ type NextRequest struct {
 	TopN    int
 	// Masks names token sets defined with EnsureMask that must be excluded.
 	Masks []string
-	// EndToken, when non-negative, asks for that token's raw score as well.
-	EndToken int
+	// EndTokens asks for the highest raw score among these tokens as well,
+	// taken before any masking. Nil asks for none.
+	EndTokens []int
 }
 
 type NextResult struct {
@@ -39,6 +42,8 @@ type MaskingLanguageModel interface {
 var tokenMasks = map[string]func(string) bool{
 	"style":    func(text string) bool { return !ordinaryVisibleToken(text) },
 	"question": func(text string) bool { return strings.Contains(text, "?") },
+	"newline":  func(text string) bool { return strings.ContainsAny(text, "\r\n") },
+	"lead":     startsWithSpace,
 }
 
 func maskExcludes(masks []string, text string) (string, bool) {
@@ -48,4 +53,9 @@ func maskExcludes(masks []string, text string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func startsWithSpace(text string) bool {
+	r, size := utf8.DecodeRuneInString(text)
+	return size > 0 && unicode.IsSpace(r)
 }

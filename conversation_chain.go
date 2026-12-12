@@ -108,7 +108,30 @@ func NewConversationChain(model LanguageModel, key []byte, conversation string, 
 	}
 	seed := sha256.Sum256([]byte("decalgo-group-chain-v1\x00" + conversation))
 	return &ConversationChain{model: model, key: append([]byte(nil), key...), conversation: conversation,
-		baseConfig: cfg, sequences: make(map[string]uint64), chain: seed}, nil
+		baseConfig: withChainDefaults(cfg), sequences: make(map[string]uint64), chain: seed}, nil
+}
+
+// usesLlamaChatFormat reports whether prompts follow the Llama 3 chat
+// template. ChainSystem prompts always do; see messageConfig.
+func usesLlamaChatFormat(cfg GenerativeConfig) bool {
+	return cfg.ChainSystem != "" || strings.Contains(cfg.Prompt, "<|start_header_id|>")
+}
+
+// withChainDefaults fills in the conversation protocol's defaults for
+// settings a configuration leaves empty.
+func withChainDefaults(cfg GenerativeConfig) GenerativeConfig {
+	if cfg.BubbleSeparator == "" && cfg.Coding == "arithmetic" && !cfg.RefreshSentences {
+		// Bubbles are paragraphs of one reply. Opening a new assistant turn
+		// instead makes a chat model answer its own previous bubble.
+		cfg.BubbleSeparator = "\n\n"
+		if cfg.BubbleEnds == nil {
+			cfg.BubbleEnds = []string{"\n\n"}
+			if usesLlamaChatFormat(cfg) {
+				cfg.BubbleEnds = append(cfg.BubbleEnds, "<|eot_id|>")
+			}
+		}
+	}
+	return cfg
 }
 
 func (c *ConversationChain) Records() []ChainRecord { return append([]ChainRecord(nil), c.records...) }
@@ -180,13 +203,13 @@ func (c *ConversationChain) Send(ctx context.Context, from string, plaintext []b
 			}
 			return ChainRecord{}, err
 		}
-		rejection := carrierRejection(carrier, cfg.MaxQuestions)
+		rejection := carrierRejection(carrier, cfg.MaxQuestions, cfg.BubbleSeparator != "")
 		semanticMargin := math.Inf(1)
 		if cfg.SemanticJudge {
 			semanticMargin = math.Inf(-1)
 		}
 		if rejection == "" && cfg.SemanticJudge {
-			_, semanticMargin, err = semanticHumanWritten(ctx, c.model, carrier)
+			_, semanticMargin, err = semanticHumanWritten(ctx, c.model, strings.ReplaceAll(carrier, "\n", " "))
 			if err != nil {
 				return ChainRecord{}, fmt.Errorf("judge generated carrier: %w", err)
 			}
@@ -262,6 +285,11 @@ func selectCarrier(options []carrierOption, strict bool, slack float64) string {
 func (c *ConversationChain) Receive(ctx context.Context, from, encrypted string) ([]byte, ChainRecord, error) {
 	if err := validateSender(from); err != nil {
 		return nil, ChainRecord{}, err
+	}
+	if c.baseConfig.BubbleSeparator != "" {
+		// Undo whitespace that terminals and messaging apps add, and accept
+		// bubbles pasted one per line.
+		encrypted = strings.Join(SplitCarrierBubbles(encrypted), "\n")
 	}
 	if encrypted == "" {
 		return nil, ChainRecord{}, errors.New("encrypted carrier is empty")
@@ -483,21 +511,35 @@ func validateSender(from string) error {
 	return nil
 }
 
-// humanWrittenCarrier applies the human-writing checks with the historical
-// limit of four questions.
-func humanWrittenCarrier(text string) bool { return carrierRejection(text, 4) == "" }
+// humanWrittenCarrier applies the human-writing checks to a single-bubble
+// carrier with the historical limit of four questions.
+func humanWrittenCarrier(text string) bool { return carrierRejection(text, 4, false) == "" }
 
 // carrierRejection is deliberately conservative and deterministic. It rejects
 // conspicuous generation failures while leaving grammar decisions to the
 // language model, and names the rule a carrier broke ("" when it passes).
+// With bubbles, each "\n"-separated bubble is checked on its own, except that
+// the question limit and the three-word minimum cover the whole carrier.
 // Selection among passing trials is then by length within a naturalness band.
-func carrierRejection(text string, maxQuestions int) string {
+func carrierRejection(text string, maxQuestions int, bubbles bool) string {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return "empty carrier"
 	}
-	if !endsSentence(trimmed) {
-		return "does not end with a full sentence"
+	parts := []string{trimmed}
+	if bubbles {
+		parts = strings.Split(trimmed, "\n")
+	}
+	label := func(i int) string {
+		if len(parts) == 1 {
+			return ""
+		}
+		return fmt.Sprintf("bubble %d ", i+1)
+	}
+	for i, part := range parts {
+		if !endsSentence(part) {
+			return label(i) + "does not end with a full sentence"
+		}
 	}
 	limit := maxQuestions
 	if limit < 0 {
@@ -506,30 +548,34 @@ func carrierRejection(text string, maxQuestions int) string {
 	if questions := strings.Count(trimmed, "?"); questions > limit {
 		return fmt.Sprintf("%d questions, limit %d", questions, limit)
 	}
-	if strings.ContainsAny(trimmed, "\r\n\t") {
-		return "contains a line break or tab"
+	for i, part := range parts {
+		if strings.ContainsAny(part, "\r\n\t") {
+			return label(i) + "contains a line break or tab"
+		}
+		if strings.Contains(part, "  ") {
+			return label(i) + "contains a double space"
+		}
 	}
-	if strings.Contains(trimmed, "  ") {
-		return "contains a double space"
-	}
-	words := strings.Fields(strings.ToLower(trimmed))
-	if len(words) < 3 {
+	if len(strings.Fields(trimmed)) < 3 {
 		return "fewer than three words"
 	}
-	normalized := make([]string, len(words))
-	for i, word := range words {
-		normalized[i] = strings.Trim(word, ".,!?;:'\"")
-		if i > 0 && normalized[i] != "" && normalized[i] == normalized[i-1] {
-			return fmt.Sprintf("repeats the word %q", normalized[i])
+	for i, part := range parts {
+		words := strings.Fields(strings.ToLower(part))
+		normalized := make([]string, len(words))
+		for j, word := range words {
+			normalized[j] = strings.Trim(word, ".,!?;:'\"")
+			if j > 0 && normalized[j] != "" && normalized[j] == normalized[j-1] {
+				return label(i) + fmt.Sprintf("repeats the word %q", normalized[j])
+			}
 		}
-	}
-	seen := make(map[string]struct{}, len(words))
-	for i := 0; i+3 < len(normalized); i++ {
-		gram := strings.Join(normalized[i:i+4], " ")
-		if _, duplicate := seen[gram]; duplicate {
-			return fmt.Sprintf("repeats the phrase %q", gram)
+		seen := make(map[string]struct{}, len(words))
+		for j := 0; j+3 < len(normalized); j++ {
+			gram := strings.Join(normalized[j:j+4], " ")
+			if _, duplicate := seen[gram]; duplicate {
+				return label(i) + fmt.Sprintf("repeats the phrase %q", gram)
+			}
+			seen[gram] = struct{}{}
 		}
-		seen[gram] = struct{}{}
 	}
 	return ""
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"testing"
@@ -39,7 +40,7 @@ func TestProcessModelProtocol(t *testing.T) {
 	if err := model.EnsureMask(ctx, "style", tokenMasks["style"]); err != nil {
 		t.Fatal(err)
 	}
-	result, err := model.NextMasked(ctx, NextRequest{Tokens: ids, TopN: 3, Masks: []string{"style"}, EndToken: 9})
+	result, err := model.NextMasked(ctx, NextRequest{Tokens: ids, TopN: 3, Masks: []string{"style"}, EndTokens: []int{12, 9}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,8 +101,11 @@ func runModelHelper() {
 					response.Candidates = append(response.Candidates, TokenCandidate{ID: id, LogProb: float64(-id), Text: helperVocabulary[id]})
 				}
 			}
-			if request.EndToken != nil {
-				score := float64(-*request.EndToken)
+			if len(request.EndTokens) != 0 {
+				score := math.Inf(-1)
+				for _, end := range request.EndTokens {
+					score = math.Max(score, float64(-end))
+				}
 				response.EndScore = &score
 			}
 		default:

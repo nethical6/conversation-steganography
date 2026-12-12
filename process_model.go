@@ -32,7 +32,7 @@ type modelRequest struct {
 	VisibleTokens []int    `json:"visible_tokens"`
 	TopN          int      `json:"top_n,omitempty"`
 	Masks         []string `json:"masks,omitempty"`
-	EndToken      *int     `json:"end_token,omitempty"`
+	EndTokens     []int    `json:"end_tokens,omitempty"`
 	Name          string   `json:"name,omitempty"`
 	IDs           []int    `json:"ids,omitempty"`
 }
@@ -169,11 +169,7 @@ func (m *ProcessModel) EnsureMask(ctx context.Context, name string, exclude func
 // excluded special tokens, every named mask, and (when req.Visible is not
 // nil) tokens that would merge with the visible text when copied.
 func (m *ProcessModel) NextMasked(ctx context.Context, req NextRequest) (NextResult, error) {
-	wire := modelRequest{Op: "next", Tokens: req.Tokens, VisibleTokens: req.Visible, TopN: req.TopN, Masks: req.Masks}
-	if req.EndToken >= 0 {
-		end := req.EndToken
-		wire.EndToken = &end
-	}
+	wire := modelRequest{Op: "next", Tokens: req.Tokens, VisibleTokens: req.Visible, TopN: req.TopN, Masks: req.Masks, EndTokens: req.EndTokens}
 	r, err := m.callContext(ctx, wire)
 	if err != nil {
 		return NextResult{}, err

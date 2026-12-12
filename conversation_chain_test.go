@@ -12,7 +12,7 @@ type plainStyleModel struct{ fakeModel }
 func (m plainStyleModel) Next(_ context.Context, _ []int, n int) ([]TokenCandidate, error) {
 	out := make([]TokenCandidate, n)
 	for i := range out {
-		out[i] = TokenCandidate{ID: i, LogProb: float64(n - i), Text: " normal"}
+		out[i] = TokenCandidate{ID: i, LogProb: float64(n - i), Text: "normal"}
 	}
 	return out, nil
 }
@@ -422,7 +422,7 @@ func TestCarrierRejectionNamesTheRule(t *testing.T) {
 		"Fine.": "fewer than three words",
 	}
 	for text, want := range cases {
-		if got := carrierRejection(text, 2); got != want {
+		if got := carrierRejection(text, 2, false); got != want {
 			t.Errorf("carrierRejection(%q) = %q; want %q", text, got, want)
 		}
 	}

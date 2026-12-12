@@ -34,7 +34,13 @@ type copySafeLanguageModel interface {
 	NextCopySafe(context.Context, []int, []int, int) ([]TokenCandidate, error)
 }
 
-const defaultMaxQuestions = 2
+const (
+	defaultMaxQuestions   = 2
+	defaultMaxBubbleChars = 320
+	// minBubbleTokens keeps the encoder from closing a bubble right after
+	// opening it.
+	minBubbleTokens = 6
+)
 
 // GenerativeConfig is shared protocol state, not a secret.
 type GenerativeConfig struct {
@@ -56,7 +62,23 @@ type GenerativeConfig struct {
 	// holds that many, tokens containing "?" are no longer candidates. Zero
 	// means the default (2); a negative value lifts the cap while generating
 	// (the human-writing check still rejects more than four).
-	MaxQuestions     int
+	MaxQuestions int
+	// BubbleSeparator is model context placed between chat bubbles, such as
+	// a paragraph break. When set, the encoder closes a bubble at a sentence
+	// end where the model would rather break or end its turn, and continues
+	// the same payload in a new bubble, so long messages read like several
+	// short texts instead of one wall of text. The carrier joins bubbles with
+	// "\n"; each may be sent as its own message. Requires arithmetic coding
+	// without RefreshSentences.
+	BubbleSeparator string
+	// BubbleEnds are texts of single tokens, such as "\n\n" or "<|eot_id|>",
+	// that close a bubble when the model prefers one of them to every
+	// permitted token. Texts that are not a single token are ignored. Only
+	// the encoder uses them.
+	BubbleEnds []string
+	// MaxBubbleChars closes a bubble at the next sentence end once it holds
+	// this many characters, even if the model would go on. Zero means 320.
+	MaxBubbleChars   int
 	ModelFingerprint string
 	// TokenCallback is called with each generated token's text as it is
 	// selected, providing real-time streaming of the carrier generation.
@@ -135,6 +157,20 @@ func NewGenerativeCodec(model LanguageModel, cfg GenerativeConfig) (*GenerativeC
 	if cfg.MaxQuestions > 64 {
 		return nil, errors.New("max-questions must be at most 64")
 	}
+	if cfg.BubbleSeparator != "" {
+		if cfg.Coding != "arithmetic" {
+			return nil, errors.New("chat bubbles require arithmetic coding")
+		}
+		if cfg.RefreshSentences {
+			return nil, errors.New("chat bubbles cannot be combined with refresh-sentences")
+		}
+	}
+	if cfg.MaxBubbleChars == 0 {
+		cfg.MaxBubbleChars = defaultMaxBubbleChars
+	}
+	if cfg.MaxBubbleChars < 40 || cfg.MaxBubbleChars > 4000 {
+		return nil, errors.New("max-bubble-chars must be between 40 and 4000")
+	}
 	if cfg.ModelFingerprint == "" {
 		cfg.ModelFingerprint = model.Fingerprint()
 	}
@@ -199,22 +235,70 @@ func (c *GenerativeCodec) EncodeUnframedWithMetrics(ctx context.Context, payload
 // filter is derived from it, so the encoder and the decoder ask the model for
 // identical candidate sets at every position.
 type carrierState struct {
-	context      []int // model context: prompt, any refreshed prompt, and carrier tokens
-	visible      []int // carrier tokens
-	questions    int   // question marks in the carrier so far
+	context      []int // model context: prompt, separators, any refreshed prompt, and carrier tokens
+	visible      []int // carrier tokens, all bubbles
+	starts       []int // index in visible where each bubble begins
+	bubbleText   strings.Builder
+	questions    int // question marks in the carrier so far
 	sinceRefresh int
 }
 
 func newCarrierState(prompt []int) *carrierState {
 	// visible is non-nil from the start so the first token is copy-safety checked too.
-	return &carrierState{context: append([]int(nil), prompt...), visible: []int{}}
+	return &carrierState{context: append([]int(nil), prompt...), visible: []int{}, starts: []int{0}}
 }
+
+// bubble returns the tokens of the bubble being written. Bubbles are
+// tokenized separately when received, so copy safety is judged per bubble.
+func (s *carrierState) bubble() []int { return s.visible[s.starts[len(s.starts)-1]:] }
 
 func (s *carrierState) push(candidate TokenCandidate) {
 	s.context = append(s.context, candidate.ID)
 	s.visible = append(s.visible, candidate.ID)
+	s.bubbleText.WriteString(candidate.Text)
 	s.questions += strings.Count(candidate.Text, "?")
 	s.sinceRefresh++
+}
+
+func (s *carrierState) startBubble(separator []int) {
+	s.context = append(s.context, separator...)
+	s.starts = append(s.starts, len(s.visible))
+	s.bubbleText.Reset()
+}
+
+// bubbles reports whether a carrier may span several chat bubbles.
+func (c *GenerativeCodec) bubbles() bool { return c.cfg.BubbleSeparator != "" }
+
+// bubbleTokens holds the token ids of the bubble separator and of the
+// BubbleEnds that are single tokens.
+type bubbleTokens struct {
+	separator []int
+	ends      []int
+}
+
+func (c *GenerativeCodec) bubbleTokens(ctx context.Context) (bubbleTokens, error) {
+	var tokens bubbleTokens
+	if !c.bubbles() {
+		return tokens, nil
+	}
+	separator, err := c.model.Tokenize(ctx, c.cfg.BubbleSeparator)
+	if err != nil {
+		return tokens, fmt.Errorf("tokenize bubble separator: %w", err)
+	}
+	if len(separator) == 0 {
+		return tokens, errors.New("bubble separator tokenizes to nothing")
+	}
+	tokens.separator = separator
+	for _, text := range c.cfg.BubbleEnds {
+		end, err := c.model.Tokenize(ctx, text)
+		if err != nil {
+			return tokens, fmt.Errorf("tokenize bubble end %q: %w", text, err)
+		}
+		if len(end) == 1 {
+			tokens.ends = append(tokens.ends, end[0])
+		}
+	}
+	return tokens, nil
 }
 
 // masks lists the token sets excluded at the state's next position.
@@ -229,12 +313,42 @@ func (c *GenerativeCodec) masks(s *carrierState) []string {
 		// fails the human-writing check. Cap questions while generating.
 		masks = append(masks, "question")
 	}
+	if c.bubbles() {
+		// Bubbles are split on line breaks and trimmed when received, so
+		// they must not contain the former or start with whitespace.
+		masks = append(masks, "newline")
+		if len(s.bubble()) == 0 {
+			masks = append(masks, "lead")
+		}
+	}
 	return masks
 }
 
+func (c *GenerativeCodec) nextAt(ctx context.Context, s *carrierState, ends []int) (NextResult, error) {
+	return c.next(ctx, NextRequest{Tokens: s.context, Visible: s.bubble(), TopN: c.cfg.TopN, Masks: c.masks(s), EndTokens: ends})
+}
+
 func (c *GenerativeCodec) candidates(ctx context.Context, s *carrierState) ([]TokenCandidate, error) {
-	result, err := c.next(ctx, NextRequest{Tokens: s.context, Visible: s.visible, TopN: c.cfg.TopN, Masks: c.masks(s), EndToken: -1})
+	result, err := c.nextAt(ctx, s, nil)
 	return result.Candidates, err
+}
+
+// closesBubble decides, for the encoder only, whether to end the current
+// bubble before the next token: at a sentence end, once the model prefers a
+// bubble end token to every permitted one or the bubble has grown long.
+// The decoder needs no such rule: it sees where bubbles end.
+func (c *GenerativeCodec) closesBubble(s *carrierState, result NextResult) bool {
+	if !c.bubbles() || len(s.bubble()) < minBubbleTokens {
+		return false
+	}
+	text := s.bubbleText.String()
+	if !endsSentenceExactly(text) {
+		return false
+	}
+	if utf8.RuneCountInString(text) >= c.cfg.MaxBubbleChars {
+		return true
+	}
+	return result.HasEnd && len(result.Candidates) > 0 && result.EndScore >= result.Candidates[0].LogProb
 }
 
 // choose appends the selected candidate to the carrier being encoded.
@@ -268,6 +382,10 @@ func (c *GenerativeCodec) encode(ctx context.Context, payload []byte, metrics *C
 		return "", fmt.Errorf("tokenize prompt: %w", err)
 	}
 	st := newCarrierState(prompt)
+	bubbles, err := c.bubbleTokens(ctx)
+	if err != nil {
+		return "", err
+	}
 	if c.cfg.Coding == "arithmetic" {
 		readOffset := 0
 		sourceBit := func(offset int) int {
@@ -295,10 +413,24 @@ func (c *GenerativeCodec) encode(ctx context.Context, payload []byte, metrics *C
 		// carrier.
 		targetBits := len(data) * 8
 		for confirmed < targetBits {
-			candidates, err := c.candidates(ctx, st)
+			var ends []int
+			if len(st.bubble()) >= minBubbleTokens {
+				ends = bubbles.ends
+			}
+			result, err := c.nextAt(ctx, st, ends)
 			if err != nil {
 				return "", err
 			}
+			if c.closesBubble(st, result) {
+				st.startBubble(bubbles.separator)
+				if c.cfg.TokenCallback != nil {
+					c.cfg.TokenCallback("\n")
+				}
+				if result, err = c.nextAt(ctx, st, nil); err != nil {
+					return "", err
+				}
+			}
+			candidates := result.Candidates
 			frequencies, err := makeFrequencies(candidates, c.cfg.Temperature, c.cfg.LengthBias)
 			if err != nil {
 				return "", err
@@ -357,14 +489,23 @@ func (c *GenerativeCodec) encode(ctx context.Context, payload []byte, metrics *C
 }
 
 // finish appends greedy tokens until the carrier ends a sentence, then checks
-// that the text re-tokenizes to exactly the chosen tokens.
+// that every bubble re-tokenizes to exactly the chosen tokens.
 func (c *GenerativeCodec) finish(ctx context.Context, st *carrierState, metrics *CarrierMetrics) (string, error) {
-	currentText, err := c.model.Detokenize(ctx, st.visible)
-	if err != nil {
-		return "", fmt.Errorf("inspect generated ending: %w", err)
+	ended := func() (bool, error) {
+		text, err := c.model.Detokenize(ctx, st.bubble())
+		if err != nil {
+			return false, fmt.Errorf("inspect generated ending: %w", err)
+		}
+		if c.bubbles() {
+			return endsSentenceExactly(text), nil
+		}
+		return endsSentence(text), nil
 	}
-	needsFinish := !endsSentence(currentText)
-	for i := 0; needsFinish && i < c.cfg.FinishTokens; i++ {
+	done, err := ended()
+	if err != nil {
+		return "", err
+	}
+	for i := 0; !done && i < c.cfg.FinishTokens; i++ {
 		candidates, err := c.candidates(ctx, st)
 		if err != nil {
 			return "", err
@@ -373,23 +514,97 @@ func (c *GenerativeCodec) finish(ctx context.Context, st *carrierState, metrics 
 			metrics.FinishTokens++
 		}
 		c.choose(st, candidates[0])
-		partial, err := c.model.Detokenize(ctx, st.visible)
+		if done, err = ended(); err != nil {
+			return "", err
+		}
+	}
+	parts := make([]string, len(st.starts))
+	for i, start := range st.starts {
+		end := len(st.visible)
+		if i+1 < len(st.starts) {
+			end = st.starts[i+1]
+		}
+		tokens := st.visible[start:end]
+		text, err := c.model.Detokenize(ctx, tokens)
 		if err != nil {
-			return "", fmt.Errorf("detokenize finishing tokens: %w", err)
+			return "", fmt.Errorf("detokenize generated tokens: %w", err)
 		}
-		trimmed := strings.TrimSpace(partial)
-		if i >= 1 && (strings.HasSuffix(trimmed, ".") || strings.HasSuffix(trimmed, "!") || strings.HasSuffix(trimmed, "?")) {
-			break
+		if err := c.checkRoundTrip(ctx, text, tokens); err != nil {
+			return "", err
+		}
+		if c.bubbles() && (text == "" || text != strings.TrimSpace(text) || strings.ContainsAny(text, "\r\n")) {
+			return "", fmt.Errorf("%w: bubble %d has surrounding whitespace or a line break", errNotTransportSafe, i+1)
+		}
+		parts[i] = text
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
+// SplitCarrierBubbles splits a received carrier into its chat bubbles: one per
+// non-empty line, with surrounding whitespace removed. Carriers never contain
+// that whitespace, so this undoes what messaging apps and terminals add.
+func SplitCarrierBubbles(text string) []string {
+	var bubbles []string
+	for _, line := range strings.Split(text, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			bubbles = append(bubbles, line)
 		}
 	}
-	text, err := c.model.Detokenize(ctx, st.visible)
-	if err != nil {
-		return "", fmt.Errorf("detokenize generated tokens: %w", err)
+	return bubbles
+}
+
+// observedCarrier is a received carrier tokenized bubble by bubble.
+type observedCarrier struct {
+	tokens []int
+	starts []int
+}
+
+func (c *GenerativeCodec) observe(ctx context.Context, text string) (observedCarrier, error) {
+	parts := []string{text}
+	if c.bubbles() {
+		parts = SplitCarrierBubbles(text)
 	}
-	if err := c.checkRoundTrip(ctx, text, st.visible); err != nil {
-		return "", err
+	observed := observedCarrier{starts: []int{0}}
+	for i, part := range parts {
+		ids, err := c.model.Tokenize(ctx, part)
+		if err != nil {
+			return observed, fmt.Errorf("tokenize generated text: %w", err)
+		}
+		if i > 0 {
+			observed.starts = append(observed.starts, len(observed.tokens))
+		}
+		observed.tokens = append(observed.tokens, ids...)
 	}
-	return text, nil
+	return observed, nil
+}
+
+// minDataEnd is the earliest token position where the payload may end. The
+// encoder never opens a bubble once the payload is complete, so with several
+// bubbles the payload ends inside the last one.
+func (o observedCarrier) minDataEnd() int {
+	if len(o.starts) > 1 {
+		return o.starts[len(o.starts)-1] + 1
+	}
+	return 0
+}
+
+// followBubbles opens a new bubble in st when position starts one in the
+// observed carrier; next is the index of the next bubble start to look for.
+//
+// Before adding the separator it repeats the request the encoder made at that
+// position to decide to close the bubble. Backends reuse their KV cache only
+// for one-token extensions and recompute the prefix otherwise, which changes
+// the logits in the last bits. Bit-identical logits on both sides therefore
+// need the decoder to make exactly the encoder's sequence of requests.
+func (c *GenerativeCodec) followBubbles(ctx context.Context, o observedCarrier, st *carrierState, position int, next *int, separator []int) error {
+	if *next < len(o.starts) && o.starts[*next] == position {
+		if _, err := c.nextAt(ctx, st, nil); err != nil {
+			return err
+		}
+		st.startBubble(separator)
+		*next++
+	}
+	return nil
 }
 
 // errNotTransportSafe marks carriers that would not survive being copied as
@@ -421,9 +636,9 @@ func (c *GenerativeCodec) checkRoundTrip(ctx context.Context, text string, gener
 
 // Decode reconstructs the framed payload from a complete generated text.
 func (c *GenerativeCodec) Decode(ctx context.Context, text string) ([]byte, error) {
-	observed, err := c.model.Tokenize(ctx, text)
+	carrier, err := c.observe(ctx, text)
 	if err != nil {
-		return nil, fmt.Errorf("tokenize generated text: %w", err)
+		return nil, err
 	}
 	prompt, err := c.model.Tokenize(ctx, c.cfg.Prompt)
 	if err != nil {
@@ -431,8 +646,10 @@ func (c *GenerativeCodec) Decode(ctx context.Context, text string) ([]byte, erro
 	}
 	st := newCarrierState(prompt)
 	if c.cfg.Coding == "arithmetic" {
-		return c.decodeArithmetic(ctx, observed, st)
+		return c.decodeArithmetic(ctx, carrier, st)
 	}
+	// Bubbles require arithmetic coding, so this carrier is a single bubble.
+	observed := carrier.tokens
 	decoded := make([]byte, 0, len(observed))
 	bitOffset := 0
 	dataEnd := len(observed)
@@ -549,21 +766,30 @@ func (c *GenerativeCodec) DecodeUnframedCandidates(ctx context.Context, text str
 	if c.cfg.RefreshSentences {
 		return nil, errors.New("unframed decoding does not support sentence context refresh")
 	}
-	observed, err := c.model.Tokenize(ctx, text)
+	carrier, err := c.observe(ctx, text)
 	if err != nil {
-		return nil, fmt.Errorf("tokenize generated text: %w", err)
+		return nil, err
 	}
 	prompt, err := c.model.Tokenize(ctx, c.cfg.Prompt)
 	if err != nil {
 		return nil, fmt.Errorf("tokenize prompt: %w", err)
 	}
+	bubbles, err := c.bubbleTokens(ctx)
+	if err != nil {
+		return nil, err
+	}
 	st := newCarrierState(prompt)
+	observed := carrier.tokens
 	decoded := make([]byte, 0, len(observed))
 	bitOffset := 0
 	encoder := newArithmeticEncoder(func(bit int) { decoded = appendBit(decoded, bitOffset, bit); bitOffset++ })
 	offsets := make([]int, len(observed)+1)
 	greedy := make([]bool, len(observed))
+	nextBubble := 1
 	for position, token := range observed {
+		if err := c.followBubbles(ctx, carrier, st, position, &nextBubble, bubbles.separator); err != nil {
+			return nil, err
+		}
 		candidates, err := c.candidates(ctx, st)
 		if err != nil {
 			return nil, err
@@ -581,7 +807,11 @@ func (c *GenerativeCodec) DecodeUnframedCandidates(ctx context.Context, text str
 		st.push(candidates[symbol])
 		offsets[position+1] = bitOffset
 	}
-	return unframedPayloads(decoded, offsets, greedy, len(observed)-c.cfg.FinishTokens)
+	firstEnd := len(observed) - c.cfg.FinishTokens
+	if minimum := carrier.minDataEnd(); firstEnd < minimum {
+		firstEnd = minimum
+	}
+	return unframedPayloads(decoded, offsets, greedy, firstEnd)
 }
 
 // unframedPayloads lists the whole-byte payloads that could end at a token
@@ -642,12 +872,21 @@ func unframedPayloads(decoded []byte, offsets []int, greedy []bool, firstEnd int
 	return payloads, nil
 }
 
-func (c *GenerativeCodec) decodeArithmetic(ctx context.Context, observed []int, st *carrierState) ([]byte, error) {
+func (c *GenerativeCodec) decodeArithmetic(ctx context.Context, carrier observedCarrier, st *carrierState) ([]byte, error) {
+	bubbles, err := c.bubbleTokens(ctx)
+	if err != nil {
+		return nil, err
+	}
+	observed := carrier.tokens
 	decoded := make([]byte, 0, len(observed))
 	bitOffset := 0
 	encoder := newArithmeticEncoder(func(bit int) { decoded = appendBit(decoded, bitOffset, bit); bitOffset++ })
 	dataEnd := -1
+	nextBubble := 1
 	for position, token := range observed {
+		if err := c.followBubbles(ctx, carrier, st, position, &nextBubble, bubbles.separator); err != nil {
+			return nil, err
+		}
 		candidates, err := c.candidates(ctx, st)
 		if err != nil {
 			return nil, err
@@ -686,6 +925,9 @@ func (c *GenerativeCodec) decodeArithmetic(ctx context.Context, observed []int, 
 	if dataEnd < 0 {
 		return nil, errors.New("generated text contains an incomplete arithmetic frame")
 	}
+	if dataEnd < carrier.minDataEnd() {
+		return nil, errors.New("generated text continues in another bubble after its payload")
+	}
 	headerBytes, want, ready, err := declaredFrame(decoded)
 	if err != nil {
 		return nil, err
@@ -716,6 +958,12 @@ func declaredFrame(decoded []byte) (headerBytes, payloadBytes int, ready bool, e
 
 func sentenceEnded(tokenText string, tokensSinceRefresh int) bool {
 	return tokensSinceRefresh >= 48 && endsSentence(tokenText)
+}
+
+// endsSentenceExactly reports whether text ends with sentence punctuation and
+// nothing after it, not even whitespace.
+func endsSentenceExactly(text string) bool {
+	return strings.HasSuffix(text, ".") || strings.HasSuffix(text, "!") || strings.HasSuffix(text, "?")
 }
 
 func endsSentence(text string) bool {

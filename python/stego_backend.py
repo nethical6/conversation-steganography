@@ -79,11 +79,14 @@ class Backend:
         ids = request["tokens"]
         top_n = int(request["top_n"])
         visible = request.get("visible_tokens")
-        end_token = request.get("end_token")
+        end_tokens = request.get("end_tokens")
         scores = self.scores(ids)
         end_score = None
-        if end_token is not None:
-            end_score = float(scores[int(end_token)])
+        if end_tokens:
+            ends = [int(t) for t in end_tokens]
+            if any(t < 0 or t >= len(scores) for t in ends):
+                raise ValueError("end token id out of range")
+            end_score = float(max(scores[t] for t in ends))
         if len(self.special):
             scores[self.special] = -np.inf
         for name in request.get("masks") or []:
