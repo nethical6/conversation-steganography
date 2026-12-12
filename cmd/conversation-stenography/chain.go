@@ -30,7 +30,7 @@ type persistedChainState struct {
 	Decrypted    map[string]string                     `json:"decrypted,omitempty"`
 }
 
-const chainStateVersion = 2
+const chainStateVersion = 3
 
 func runChain(mode string, args []string, in io.Reader, out, errOut io.Writer) error {
 	local, err := loadLocalGenerativeConfig(resolveSupportFile("conversation-stenography.local.json"))

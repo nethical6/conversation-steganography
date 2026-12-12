@@ -696,49 +696,94 @@ func appendBit(dst []byte, offset, bit int) []byte {
 }
 
 func (c *GenerativeCodec) candidates(ctx context.Context, tokens, visibleTokens []int) ([]TokenCandidate, error) {
-	want := c.cfg.TopN
-	requested := want
+	var masks []string
 	if c.cfg.StrictStyle {
+		masks = append(masks, "style")
+	}
+	result, err := c.next(ctx, NextRequest{Tokens: tokens, Visible: visibleTokens, TopN: c.cfg.TopN, Masks: masks, EndToken: -1})
+	return result.Candidates, err
+}
+
+// next returns exactly req.TopN candidates, best first, none of which is
+// excluded by req.Masks. Backends that implement MaskingLanguageModel filter
+// on their side; for any other model a wider candidate pool is requested and
+// filtered here. Both paths pick the highest-scoring permitted tokens.
+func (c *GenerativeCodec) next(ctx context.Context, req NextRequest) (NextResult, error) {
+	if masking, ok := c.model.(MaskingLanguageModel); ok {
+		for _, name := range req.Masks {
+			if err := masking.EnsureMask(ctx, name, tokenMasks[name]); err != nil {
+				return NextResult{}, err
+			}
+		}
+		result, err := masking.NextMasked(ctx, req)
+		if err != nil {
+			return NextResult{}, fmt.Errorf("predict next token: %w", err)
+		}
+		if len(result.Candidates) != req.TopN {
+			return NextResult{}, fmt.Errorf("model returned %d candidates; want %d", len(result.Candidates), req.TopN)
+		}
+		sortCandidates(result.Candidates)
+		seen := make(map[int]struct{}, len(result.Candidates))
+		for _, candidate := range result.Candidates {
+			if _, ok := seen[candidate.ID]; ok {
+				return NextResult{}, fmt.Errorf("model returned duplicate candidate token %d", candidate.ID)
+			}
+			seen[candidate.ID] = struct{}{}
+			if name, excluded := maskExcludes(req.Masks, candidate.Text); excluded {
+				return NextResult{}, fmt.Errorf("model returned token %d (%q) excluded by mask %q", candidate.ID, candidate.Text, name)
+			}
+		}
+		return result, nil
+	}
+	want := req.TopN
+	requested := want
+	if c.cfg.StrictStyle && len(req.Masks) > 0 {
 		requested *= c.cfg.CandidatePool
 	}
-	var got []TokenCandidate
-	var err error
-	if safe, ok := c.model.(copySafeLanguageModel); ok {
-		got, err = safe.NextCopySafe(ctx, tokens, visibleTokens, requested)
-	} else {
-		got, err = c.model.Next(ctx, tokens, requested)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("predict next token: %w", err)
-	}
-	if len(got) != requested {
-		return nil, fmt.Errorf("model returned %d candidates; want %d", len(got), requested)
-	}
-	sort.Slice(got, func(i, j int) bool {
-		if got[i].LogProb == got[j].LogProb {
-			return got[i].ID < got[j].ID
+	for {
+		var got []TokenCandidate
+		var err error
+		if safe, ok := c.model.(copySafeLanguageModel); ok && req.Visible != nil {
+			got, err = safe.NextCopySafe(ctx, req.Tokens, req.Visible, requested)
+		} else {
+			got, err = c.model.Next(ctx, req.Tokens, requested)
 		}
-		return got[i].LogProb > got[j].LogProb
+		if err != nil {
+			return NextResult{}, fmt.Errorf("predict next token: %w", err)
+		}
+		if len(got) != requested {
+			return NextResult{}, fmt.Errorf("model returned %d candidates; want %d", len(got), requested)
+		}
+		sortCandidates(got)
+		seen := make(map[int]struct{}, len(got))
+		filtered := make([]TokenCandidate, 0, want)
+		for _, candidate := range got {
+			if _, ok := seen[candidate.ID]; ok {
+				return NextResult{}, fmt.Errorf("model returned duplicate candidate token %d", candidate.ID)
+			}
+			seen[candidate.ID] = struct{}{}
+			if _, excluded := maskExcludes(req.Masks, candidate.Text); excluded {
+				continue
+			}
+			filtered = append(filtered, candidate)
+			if len(filtered) == want {
+				return NextResult{Candidates: filtered}, nil
+			}
+		}
+		if requested >= want*c.cfg.CandidatePool {
+			return NextResult{}, fmt.Errorf("only %d of %d model candidates passed visible-text filtering; need %d", len(filtered), requested, want)
+		}
+		requested = want * c.cfg.CandidatePool
+	}
+}
+
+func sortCandidates(candidates []TokenCandidate) {
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].LogProb == candidates[j].LogProb {
+			return candidates[i].ID < candidates[j].ID
+		}
+		return candidates[i].LogProb > candidates[j].LogProb
 	})
-	seen := make(map[int]struct{}, len(got))
-	filtered := make([]TokenCandidate, 0, want)
-	for _, candidate := range got {
-		if _, ok := seen[candidate.ID]; ok {
-			return nil, fmt.Errorf("model returned duplicate candidate token %d", candidate.ID)
-		}
-		seen[candidate.ID] = struct{}{}
-		if c.cfg.StrictStyle && !ordinaryVisibleToken(candidate.Text) {
-			continue
-		}
-		filtered = append(filtered, candidate)
-		if len(filtered) == want {
-			break
-		}
-	}
-	if len(filtered) != want {
-		return nil, fmt.Errorf("only %d of %d model candidates passed strict visible-text filtering; need %d", len(filtered), requested, want)
-	}
-	return filtered, nil
 }
 
 var disallowedVisibleWords = map[string]struct{}{

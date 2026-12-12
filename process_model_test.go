@@ -33,11 +33,38 @@ func TestProcessModelProtocol(t *testing.T) {
 	if err != nil || len(candidates) != 4 {
 		t.Fatalf("next: %v, %v", candidates, err)
 	}
+	if model.VocabularySize() != len(helperVocabulary) {
+		t.Fatalf("vocabulary size %d", model.VocabularySize())
+	}
+	if err := model.EnsureMask(ctx, "style", tokenMasks["style"]); err != nil {
+		t.Fatal(err)
+	}
+	result, err := model.NextMasked(ctx, NextRequest{Tokens: ids, TopN: 3, Masks: []string{"style"}, EndToken: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.HasEnd || result.EndScore != -9 {
+		t.Fatalf("end score %v %v", result.EndScore, result.HasEnd)
+	}
+	for _, candidate := range result.Candidates {
+		if !ordinaryVisibleToken(candidate.Text) {
+			t.Fatalf("masked candidate returned: %#v", result.Candidates)
+		}
+	}
+	if len(result.Candidates) != 3 || result.Candidates[0].ID != 0 || result.Candidates[1].ID != 2 {
+		t.Fatalf("unexpected masked candidates: %#v", result.Candidates)
+	}
 }
+
+// helperVocabulary is the fake backend's token text by id; ids 1 and 3 fail
+// the style filter.
+var helperVocabulary = []string{" hi", " #tag", " there", "\n", " friend", " how", " are", " you", "?", " ok"}
 
 func runModelHelper() {
 	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 4096), 1<<20)
 	encoder := json.NewEncoder(os.Stdout)
+	masks := map[string]map[int]bool{}
 	for scanner.Scan() {
 		var request modelRequest
 		if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
@@ -47,6 +74,7 @@ func runModelHelper() {
 		switch request.Op {
 		case "info":
 			response.Fingerprint = "helper-v1"
+			response.VocabSize = len(helperVocabulary)
 		case "tokenize":
 			for _, r := range request.Text {
 				response.Tokens = append(response.Tokens, int(r))
@@ -55,9 +83,26 @@ func runModelHelper() {
 			for _, id := range request.Tokens {
 				response.Text += string(rune(id))
 			}
+		case "vocab":
+			response.Texts = helperVocabulary
+		case "mask":
+			masks[request.Name] = map[int]bool{}
+			for _, id := range request.IDs {
+				masks[request.Name][id] = true
+			}
 		case "next":
-			for i := 0; i < request.TopN; i++ {
-				response.Candidates = append(response.Candidates, TokenCandidate{ID: i, LogProb: float64(-i)})
+			for id := 0; len(response.Candidates) < request.TopN && id < len(helperVocabulary); id++ {
+				excluded := false
+				for _, name := range request.Masks {
+					excluded = excluded || masks[name][id]
+				}
+				if !excluded {
+					response.Candidates = append(response.Candidates, TokenCandidate{ID: id, LogProb: float64(-id), Text: helperVocabulary[id]})
+				}
+			}
+			if request.EndToken != nil {
+				score := float64(-*request.EndToken)
+				response.EndScore = &score
 			}
 		default:
 			response.OK = false
