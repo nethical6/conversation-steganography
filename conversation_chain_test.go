@@ -12,7 +12,7 @@ type plainStyleModel struct{ fakeModel }
 func (m plainStyleModel) Next(_ context.Context, _ []int, n int) ([]TokenCandidate, error) {
 	out := make([]TokenCandidate, n)
 	for i := range out {
-		out[i] = TokenCandidate{ID: i, LogProb: float64(n - i), Text: " normal"}
+		out[i] = TokenCandidate{ID: i, LogProb: float64(n - i), Text: "normal"}
 	}
 	return out, nil
 }
@@ -50,11 +50,11 @@ func TestEncodingBudgetContainsOnlyRequiredFields(t *testing.T) {
 	chain := newTestChain(t, "budget")
 	chain.baseConfig.Coding = "arithmetic"
 	message := []byte("i think i might've fucked up a bit too hard")
-	budget, err := chain.EncodingBudget(message)
+	budget, err := chain.EncodingBudget(context.Background(), message)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if budget.PlaintextBytes != len(message) || budget.AuthenticationBytes != 16 || budget.FrameLengthBytes != 0 || budget.TerminationBytes != 0 {
+	if budget.PlaintextBytes != len(message) || budget.AuthenticationBytes != chainTagSize || budget.FrameLengthBytes != 0 || budget.TerminationBytes != 0 {
 		t.Fatalf("unexpected budget: %#v", budget)
 	}
 	if budget.TotalHiddenBytes != budget.PackedBytes+budget.AuthenticationBytes+budget.FrameLengthBytes+budget.TerminationBytes {
@@ -69,14 +69,14 @@ func TestShortChatEncodingBudget(t *testing.T) {
 	chain := newTestChain(t, "compact-budget")
 	chain.baseConfig.Coding = "arithmetic"
 	chain.baseConfig.CarrierTrials = 8
-	budget, err := chain.EncodingBudget([]byte("meet me after lunch"))
+	budget, err := chain.EncodingBudget(context.Background(), []byte("meet me after lunch"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if budget.PackedBytes != 0 || budget.AuthenticationBytes != sivTagSize || budget.FrameLengthBytes != 0 || budget.TerminationBytes != 0 || budget.TotalHiddenBytes != sivTagSize {
+	if budget.PackedBytes != 0 || budget.AuthenticationBytes != chainTagSize || budget.FrameLengthBytes != 0 || budget.TerminationBytes != 0 || budget.TotalHiddenBytes != chainTagSize {
 		t.Fatalf("unexpected compact budget: %#v", budget)
 	}
-	if budget.BaselineAuthenticationHypotheses != 8*(len(packingModes())+1)+1 || budget.BaselineAuthenticationBits < 118 {
+	if budget.BaselineAuthenticationHypotheses != 8*len(packingModes()) || budget.BaselineAuthenticationBits < 54 {
 		t.Fatalf("phrase authentication fell below its bound: %#v", budget)
 	}
 }
@@ -85,11 +85,11 @@ func TestDenseConnectiveEncodingBudget(t *testing.T) {
 	chain := newTestChain(t, "dense-budget")
 	chain.baseConfig.Coding = "arithmetic"
 	message := []byte("i that it is in the and it is for me")
-	budget, err := chain.EncodingBudget(message)
+	budget, err := chain.EncodingBudget(context.Background(), message)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if budget.PackedBytes != 7 || budget.AuthenticationBytes != 16 || budget.FrameLengthBytes != 0 || budget.TotalHiddenBytes != 23 {
+	if budget.PackedBytes != 7 || budget.AuthenticationBytes != chainTagSize || budget.FrameLengthBytes != 0 || budget.TotalHiddenBytes != 7+chainTagSize {
 		t.Fatalf("unexpected dense budget: %#v", budget)
 	}
 }
@@ -210,21 +210,21 @@ func TestConversationCompressionDictionaryRestoresExactly(t *testing.T) {
 func TestImplicitCarrierTrialAddsNoPayloadBytes(t *testing.T) {
 	chain := newTestChain(t, "trials")
 	plaintext := []byte("same message")
-	first, err := chain.sealTrial("bob", 0, 0, 0, plaintext)
+	first, err := sealPacked(chain, 0, plaintext)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fourth, err := chain.sealTrial("bob", 0, 0, 3, plaintext)
+	fourth, err := sealPacked(chain, 3, plaintext)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(first) != len(fourth) || reflect.DeepEqual(first, fourth) {
 		t.Fatalf("trial must change ciphertext without changing size: %d/%d equal=%v", len(first), len(fourth), reflect.DeepEqual(first, fourth))
 	}
-	if _, err := chain.openTrials("bob", 0, 0, fourth, 3); err == nil {
+	if _, err := chain.openTrials(context.Background(), "bob", 0, 0, fourth, 3); err == nil {
 		t.Fatal("opened a trial outside the synchronized search range")
 	}
-	got, err := chain.openTrials("bob", 0, 0, fourth, 4)
+	got, err := chain.openTrials(context.Background(), "bob", 0, 0, fourth, 4)
 	if err != nil || !reflect.DeepEqual(got, plaintext) {
 		t.Fatalf("got %q, %v", got, err)
 	}
@@ -235,12 +235,12 @@ func TestAuthenticationHypothesisSecurityBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := 8*(len(packingModes())+1) + 1
+	want := 8 * len(packingModes())
 	if hypotheses != want {
 		t.Fatalf("got %d hypotheses; want %d", hypotheses, want)
 	}
 	bits := effectiveAuthenticationBits(hypotheses)
-	if bits < 118 || bits >= 128 {
+	if bits < 54 || bits >= 64 {
 		t.Fatalf("unexpected effective authentication strength %.3f bits", bits)
 	}
 	maximumCandidates := maxAuthenticationHypotheses / hypotheses
@@ -250,8 +250,8 @@ func TestAuthenticationHypothesisSecurityBound(t *testing.T) {
 	if _, err := authenticationHypotheses(maximumCandidates+1, 8); err == nil {
 		t.Fatal("oversized authentication search accepted")
 	}
-	if floor := effectiveAuthenticationBits(maxAuthenticationHypotheses + hypotheses); floor < 112 {
-		t.Fatalf("configured search floor fell below 112 bits: %.3f", floor)
+	if floor := effectiveAuthenticationBits(maxAuthenticationHypotheses + hypotheses); floor < 48 {
+		t.Fatalf("configured search floor fell below 48 bits: %.3f", floor)
 	}
 }
 
@@ -262,58 +262,18 @@ func TestPackingModeIsAuthenticatedWithoutPayloadByte(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := chain.sealTrial("bob", 0, 0, 0, plaintext)
+	sealed, err := sealPacked(chain, 0, plaintext)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(body) != 0 || len(sealed) != sivTagSize {
+	if len(body) != 0 || len(sealed) != chainTagSize {
 		t.Fatalf("mode consumed payload space: mode=%d body=%d sealed=%d", mode, len(body), len(sealed))
 	}
 	wrongMode := mode + 1
-	if _, err := openSIV(chain.key, chain.trialModeAAD("bob", 0, 0, 0, wrongMode), sealed); err == nil {
+	if _, err := openSIVTag(chain.key, chain.trialModeAAD("bob", 0, 0, 0, wrongMode), sealed, chainTagSize); err == nil {
 		t.Fatal("detached packing mode was not authenticated")
 	}
-	got, err := chain.openTrials("bob", 0, 0, sealed, 1)
-	if err != nil || !reflect.DeepEqual(got, plaintext) {
-		t.Fatalf("got %q, %v", got, err)
-	}
-}
-
-func TestInlinePackingModeSIVCompatibility(t *testing.T) {
-	chain := newTestChain(t, "inline-mode-compatibility")
-	plaintext := []byte("older packed record")
-	packed, err := packMessage(plaintext)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sealed, err := sealSIV(chain.key, chain.trialAAD("bob", 0, 0, 0), packed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := chain.openTrials("bob", 0, 0, sealed, 1)
-	if err != nil || !reflect.DeepEqual(got, plaintext) {
-		t.Fatalf("got %q, %v", got, err)
-	}
-}
-
-func TestFramedGenerativeCarrierCompatibility(t *testing.T) {
-	ctx := context.Background()
-	sender := newTestChain(t, "framed-carrier-compatibility")
-	receiver := newTestChain(t, "framed-carrier-compatibility")
-	plaintext := []byte("legacy framed carrier")
-	sealed, err := sender.sealTrial("bob", 0, 0, 0, plaintext)
-	if err != nil {
-		t.Fatal(err)
-	}
-	codec, err := NewGenerativeCodec(sender.model, sender.messageConfig("bob"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	carrier, err := codec.Encode(ctx, sealed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _, err := receiver.Receive(ctx, "bob", carrier)
+	got, err := chain.openTrials(context.Background(), "bob", 0, 0, sealed, 1)
 	if err != nil || !reflect.DeepEqual(got, plaintext) {
 		t.Fatalf("got %q, %v", got, err)
 	}
@@ -330,7 +290,7 @@ func TestSendSelectsShortestCarrierTrial(t *testing.T) {
 	}
 	shortest := 0
 	for trial := 0; trial < 4; trial++ {
-		sealed, err := chain.sealTrial("bob", 0, 0, trial, plaintext)
+		sealed, err := sealPacked(chain, trial, plaintext)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -412,6 +372,22 @@ func TestHumanWrittenCarrierGate(t *testing.T) {
 	}
 }
 
+func TestCarrierRejectionNamesTheRule(t *testing.T) {
+	cases := map[string]string{
+		"That sounds good. What about you?":          "",
+		"What? Why? How?":                            "3 questions, limit 2",
+		"This is is broken.":                         `repeats the word "is"`,
+		"unfinished thought":                         "does not end with a full sentence",
+		"one two three four and one two three four.": `repeats the phrase "one two three four"`,
+		"Fine.": "fewer than three words",
+	}
+	for text, want := range cases {
+		if got := carrierRejection(text, 2, false); got != want {
+			t.Errorf("carrierRejection(%q) = %q; want %q", text, got, want)
+		}
+	}
+}
+
 func TestSemanticHumanWritingJudge(t *testing.T) {
 	ctx := context.Background()
 	approved, margin, err := semanticHumanWritten(ctx, judgeModel{fakeModel{"judge"}, true}, "I finally made it home, and the rain was ridiculous.")
@@ -425,4 +401,49 @@ func TestSemanticHumanWritingJudge(t *testing.T) {
 	if _, _, err := semanticHumanWritten(ctx, fakeModel{"missing-answers"}, "ordinary text"); err == nil {
 		t.Fatal("judge accepted a model without explicit YES and NO scores")
 	}
+}
+
+func TestPromptHistoryIsWindowed(t *testing.T) {
+	ctx := context.Background()
+	key := []byte("0123456789abcdef0123456789abcdef")
+	for _, tc := range []struct {
+		window int
+		shown  int
+	}{{1, 1}, {0, 3}, {-1, 3}} {
+		cfg := GenerativeConfig{Prompt: "P", TopN: 4, Coding: "arithmetic", FinishTokens: 8, HistoryMessages: tc.window}
+		chain, err := NewConversationChain(newBubbleModel(), key, "history", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sent []string
+		for i := 0; i < 3; i++ {
+			record, err := chain.Send(ctx, "bob", []byte{byte(i)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sent = append(sent, record.Encrypted)
+		}
+		prompt := chain.messageConfig("bob").Prompt
+		shown := 0
+		for i, carrier := range sent {
+			if strings.Contains(prompt, carrier) {
+				shown++
+				if i < len(sent)-tc.shown {
+					t.Fatalf("window %d: prompt still shows message %d", tc.window, i)
+				}
+			}
+		}
+		if shown != tc.shown {
+			t.Fatalf("window %d: prompt shows %d of %d messages; want %d", tc.window, shown, len(sent), tc.shown)
+		}
+	}
+}
+
+// sealPacked packs plaintext as Send does and seals it as message 0 of bob.
+func sealPacked(chain *ConversationChain, trial int, plaintext []byte) ([]byte, error) {
+	mode, body, err := chain.pack(context.Background(), plaintext)
+	if err != nil {
+		return nil, err
+	}
+	return chain.sealTrial("bob", 0, 0, trial, mode, body)
 }

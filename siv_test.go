@@ -54,3 +54,41 @@ func TestSIVRoundTripDeterminismAndAuthentication(t *testing.T) {
 		t.Fatal("wrong associated data authenticated")
 	}
 }
+
+func TestTruncatedSIVTag(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	aad := []byte("chain state")
+	for _, plaintext := range [][]byte{nil, []byte("hi"), []byte("exactly sixteen!"), []byte("a longer message spanning several AES blocks")} {
+		sealed, err := sealSIVTag(key, aad, plaintext, chainTagSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sealed) != len(plaintext)+chainTagSize {
+			t.Fatalf("sealed length %d; want %d", len(sealed), len(plaintext)+chainTagSize)
+		}
+		again, _ := sealSIVTag(key, aad, plaintext, chainTagSize)
+		if !bytes.Equal(sealed, again) {
+			t.Fatal("truncated SIV is not deterministic")
+		}
+		got, err := openSIVTag(key, aad, sealed, chainTagSize)
+		if err != nil || !bytes.Equal(got, plaintext) {
+			t.Fatalf("got %q, %v", got, err)
+		}
+		for i := range sealed {
+			tampered := append([]byte(nil), sealed...)
+			tampered[i] ^= 1
+			if _, err := openSIVTag(key, aad, tampered, chainTagSize); err == nil {
+				t.Fatalf("accepted a flipped bit in byte %d", i)
+			}
+		}
+		if _, err := openSIVTag(key, []byte("other state"), sealed, chainTagSize); err == nil {
+			t.Fatal("accepted the wrong associated data")
+		}
+		if full, _ := sealSIV(key, aad, plaintext); bytes.Equal(full[:chainTagSize], sealed[:chainTagSize]) {
+			t.Fatal("truncated SIV shares keys with RFC 5297 SIV")
+		}
+	}
+	if _, err := sealSIVTag(key, aad, nil, 4); err == nil {
+		t.Fatal("accepted a tag shorter than 64 bits")
+	}
+}

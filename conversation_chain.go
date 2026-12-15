@@ -30,6 +30,20 @@ type ConversationChain struct {
 	records      []ChainRecord
 	sequences    map[string]uint64
 	chain        [32]byte
+
+	compressor      *modelCompressor
+	compressorReady bool
+	lastPack        packResult
+}
+
+// packResult memoizes the packing of the latest plaintext, which costs a
+// model pass when the model compresses it.
+type packResult struct {
+	plaintext string
+	records   int
+	mode      byte
+	body      []byte
+	valid     bool
 }
 
 // EncodingBudget accounts for every bit embedded in a text carrier. Prompt,
@@ -52,9 +66,8 @@ func authenticationHypotheses(candidateCount, trials int) (int, error) {
 	if candidateCount < 1 || trials < 1 {
 		return 0, errors.New("authentication search dimensions must be positive")
 	}
-	// Each boundary candidate tries every detached mode and trial, then the
-	// inline-mode legacy form and the former GCM form.
-	perCandidate := trials*(len(packingModes())+1) + 1
+	// Each boundary candidate tries every detached packing mode and trial.
+	perCandidate := trials * len(packingModes())
 	if candidateCount > maxAuthenticationHypotheses/perCandidate {
 		return 0, fmt.Errorf("authentication search would exceed %d hypotheses", maxAuthenticationHypotheses)
 	}
@@ -65,15 +78,15 @@ func effectiveAuthenticationBits(hypotheses int) float64 {
 	if hypotheses < 1 {
 		return 0
 	}
-	return 128 - math.Log2(float64(hypotheses))
+	return 8*chainTagSize - math.Log2(float64(hypotheses))
 }
 
-func (c *ConversationChain) EncodingBudget(plaintext []byte) (EncodingBudget, error) {
-	_, packed, err := packMessageDetached(plaintext, c.compressionDictionary())
+func (c *ConversationChain) EncodingBudget(ctx context.Context, plaintext []byte) (EncodingBudget, error) {
+	_, packed, err := c.pack(ctx, plaintext)
 	if err != nil {
 		return EncodingBudget{}, err
 	}
-	authenticationBytes := sivTagSize
+	authenticationBytes := chainTagSize
 	frameLengthBytes := 0
 	trials := c.baseConfig.CarrierTrials
 	if trials == 0 {
@@ -108,7 +121,52 @@ func NewConversationChain(model LanguageModel, key []byte, conversation string, 
 	}
 	seed := sha256.Sum256([]byte("decalgo-group-chain-v1\x00" + conversation))
 	return &ConversationChain{model: model, key: append([]byte(nil), key...), conversation: conversation,
-		baseConfig: cfg, sequences: make(map[string]uint64), chain: seed}, nil
+		baseConfig: withChainDefaults(cfg), sequences: make(map[string]uint64), chain: seed}, nil
+}
+
+const defaultHistoryMessages = 6
+
+// llamaCompressionPrompt frames a plaintext as a casual message so the model
+// predicts it well. Both peers must use the same prompt.
+const llamaCompressionPrompt = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCasual text messages between two close friends.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n"
+
+// usesLlamaChatFormat reports whether prompts follow the Llama 3 chat
+// template. ChainSystem prompts always do; see messageConfig.
+func usesLlamaChatFormat(cfg GenerativeConfig) bool {
+	return cfg.ChainSystem != "" || strings.Contains(cfg.Prompt, "<|start_header_id|>")
+}
+
+// withChainDefaults fills in the conversation protocol's defaults for
+// settings a configuration leaves empty.
+func withChainDefaults(cfg GenerativeConfig) GenerativeConfig {
+	if cfg.CompressionPrompt == "" {
+		if usesLlamaChatFormat(cfg) {
+			cfg.CompressionPrompt = llamaCompressionPrompt
+			if cfg.CompressionEnd == "" {
+				cfg.CompressionEnd = "<|eot_id|>"
+			}
+		} else {
+			cfg.CompressionPrompt = "Text message:\n"
+			if cfg.CompressionEnd == "" {
+				cfg.CompressionEnd = "\n"
+			}
+		}
+	}
+	if cfg.HistoryMessages == 0 {
+		cfg.HistoryMessages = defaultHistoryMessages
+	}
+	if cfg.BubbleSeparator == "" && cfg.Coding == "arithmetic" && !cfg.RefreshSentences {
+		// Bubbles are paragraphs of one reply. Opening a new assistant turn
+		// instead makes a chat model answer its own previous bubble.
+		cfg.BubbleSeparator = "\n\n"
+		if cfg.BubbleEnds == nil {
+			cfg.BubbleEnds = []string{"\n\n"}
+			if usesLlamaChatFormat(cfg) {
+				cfg.BubbleEnds = append(cfg.BubbleEnds, "<|eot_id|>")
+			}
+		}
+	}
+	return cfg
 }
 
 func (c *ConversationChain) Records() []ChainRecord { return append([]ChainRecord(nil), c.records...) }
@@ -156,11 +214,17 @@ func (c *ConversationChain) Send(ctx context.Context, from string, plaintext []b
 	if err != nil {
 		return ChainRecord{}, err
 	}
-	trialCount := codec.Config().CarrierTrials
+	cfg := codec.Config()
+	mode, packed, err := c.pack(ctx, plaintext)
+	if err != nil {
+		return ChainRecord{}, err
+	}
+	trialCount := cfg.CarrierTrials
 	var options []carrierOption
+	var rejections []string
 	var lastErr error
 	for trial := 0; trial < trialCount; trial++ {
-		sealed, err := c.sealTrial(from, record.Index, record.SenderSequence, trial, plaintext)
+		sealed, err := c.sealTrial(from, record.Index, record.SenderSequence, trial, mode, packed)
 		if err != nil {
 			return ChainRecord{}, err
 		}
@@ -173,38 +237,37 @@ func (c *ConversationChain) Send(ctx context.Context, from string, plaintext []b
 		}
 		if err != nil {
 			lastErr = err
-			if strings.Contains(err.Error(), "tokenizer cannot losslessly represent") {
+			if errors.Is(err, errNotTransportSafe) {
 				continue
 			}
 			return ChainRecord{}, err
 		}
-		human := humanWrittenCarrier(carrier)
+		rejection := carrierRejection(carrier, cfg.MaxQuestions, cfg.BubbleSeparator != "")
 		semanticMargin := math.Inf(1)
-		if codec.Config().SemanticJudge {
+		if cfg.SemanticJudge {
 			semanticMargin = math.Inf(-1)
 		}
-		if human && codec.Config().SemanticJudge {
-			_, semanticMargin, err = semanticHumanWritten(ctx, c.model, carrier)
+		if rejection == "" && cfg.SemanticJudge {
+			_, semanticMargin, err = semanticHumanWritten(ctx, c.model, strings.ReplaceAll(carrier, "\n", " "))
 			if err != nil {
 				return ChainRecord{}, fmt.Errorf("judge generated carrier: %w", err)
 			}
-			human = semanticMargin >= codec.Config().SemanticThreshold
+			if semanticMargin < cfg.SemanticThreshold {
+				rejection = fmt.Sprintf("semantic judge margin %.3f is below %.3f", semanticMargin, cfg.SemanticThreshold)
+			}
 		}
-		options = append(options, carrierOption{text: carrier, metrics: metrics, human: human, semanticMargin: semanticMargin})
+		if rejection != "" {
+			rejections = append(rejections, rejection)
+		}
+		options = append(options, carrierOption{text: carrier, metrics: metrics, human: rejection == "", semanticMargin: semanticMargin})
 	}
-	best := selectCarrier(options, codec.Config().StrictStyle, codec.Config().NaturalnessSlack)
+	best := selectCarrier(options, cfg.StrictStyle, cfg.NaturalnessSlack)
 	if best == "" {
-		if lastErr != nil {
+		if len(options) == 0 && lastErr != nil {
 			return ChainRecord{}, fmt.Errorf("could not produce a transport-safe carrier after %d trials: %w", trialCount, lastErr)
 		}
-		if len(options) != 0 {
-			bestMargin := math.Inf(-1)
-			for _, option := range options {
-				if option.semanticMargin > bestMargin {
-					bestMargin = option.semanticMargin
-				}
-			}
-			return ChainRecord{}, fmt.Errorf("none of %d carrier trials passed the human-writing checks (best semantic YES-NO margin %.3f)", trialCount, bestMargin)
+		if len(rejections) != 0 {
+			return ChainRecord{}, fmt.Errorf("none of %d carrier trials passed the human-writing checks (%s); try a shorter message or more carrier_trials", trialCount, strings.Join(rejections, "; "))
 		}
 		return ChainRecord{}, fmt.Errorf("none of %d carrier trials produced a carrier", trialCount)
 	}
@@ -262,6 +325,11 @@ func (c *ConversationChain) Receive(ctx context.Context, from, encrypted string)
 	if err := validateSender(from); err != nil {
 		return nil, ChainRecord{}, err
 	}
+	if c.baseConfig.BubbleSeparator != "" {
+		// Undo whitespace that terminals and messaging apps add, and accept
+		// bubbles pasted one per line.
+		encrypted = strings.Join(SplitCarrierBubbles(encrypted), "\n")
+	}
 	if encrypted == "" {
 		return nil, ChainRecord{}, errors.New("encrypted carrier is empty")
 	}
@@ -280,19 +348,18 @@ func (c *ConversationChain) Receive(ctx context.Context, from, encrypted string)
 				return nil, ChainRecord{}, searchErr
 			}
 			for _, sealed := range candidates {
-				plaintext, err = c.openTrials(from, record.Index, record.SenderSequence, sealed, codec.Config().CarrierTrials)
+				plaintext, err = c.openTrials(ctx, from, record.Index, record.SenderSequence, sealed, codec.Config().CarrierTrials)
 				if err == nil {
 					accepted = true
 					break
 				}
 			}
 		}
-	}
-	if !accepted {
+	} else {
 		var sealed []byte
 		sealed, err = codec.Decode(ctx, encrypted)
 		if err == nil {
-			plaintext, err = c.openTrials(from, record.Index, record.SenderSequence, sealed, codec.Config().CarrierTrials)
+			plaintext, err = c.openTrials(ctx, from, record.Index, record.SenderSequence, sealed, codec.Config().CarrierTrials)
 			accepted = err == nil
 		}
 	}
@@ -310,20 +377,38 @@ func (c *ConversationChain) usesUnframedArithmetic() bool {
 	return c.baseConfig.Coding == "arithmetic" && !c.baseConfig.RefreshSentences
 }
 
+// promptHistory is the window of recent records shown to the model.
+func (c *ConversationChain) promptHistory() []ChainRecord {
+	records := c.records
+	if window := c.baseConfig.HistoryMessages; window >= 0 && len(records) > window {
+		records = records[len(records)-window:]
+	}
+	return records
+}
+
 func (c *ConversationChain) messageConfig(from string) GenerativeConfig {
 	cfg := c.baseConfig
+	history := c.promptHistory()
 	if cfg.ChainSystem != "" {
 		var transcript strings.Builder
 		if len(c.records) == 0 {
 			transcript.WriteString("The group chat has just started.")
 		} else {
 			transcript.WriteString("Earlier chat messages, oldest first:\n\n")
-			for _, record := range c.records {
+			for _, record := range history {
 				transcript.WriteString(escapePromptControl(record.Encrypted))
 				transcript.WriteString("\n\n")
 			}
 		}
-		transcript.WriteString("\nWrite only one natural reply by the current participant. Do not include a name, label, signature, or transcript.")
+		if cfg.BubbleSeparator != "" {
+			// A carrier often has to go on after the model would have ended
+			// its turn. Asked for one reply, the model then drifts into
+			// assistant boilerplate ("Thank you for reaching out."); asked
+			// for texts in a row, carrying on is what it expects to do.
+			transcript.WriteString("\nWrite the current participant's next texts: a few short chat messages in a row, separated by blank lines, the way people text. Do not include a name, label, signature, or transcript.")
+		} else {
+			transcript.WriteString("\nWrite only one natural reply by the current participant. Do not include a name, label, signature, or transcript.")
+		}
 		cfg.Prompt = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n" + cfg.ChainSystem +
 			"<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n" + transcript.String() +
 			"<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
@@ -332,7 +417,7 @@ func (c *ConversationChain) messageConfig(from string) GenerativeConfig {
 	var prompt strings.Builder
 	prompt.WriteString(cfg.Prompt)
 	prompt.WriteString("\n\nVisible group conversation:\n")
-	for _, record := range c.records {
+	for _, record := range history {
 		prompt.WriteString(record.Encrypted)
 		prompt.WriteString("\n\n")
 	}
@@ -356,63 +441,81 @@ func (c *ConversationChain) commit(record ChainRecord) {
 	c.sequences[record.From]++
 }
 
-func (c *ConversationChain) seal(from string, index, sequence uint64, plaintext []byte) ([]byte, error) {
-	return c.sealTrial(from, index, sequence, 0, plaintext)
-}
-
-func (c *ConversationChain) sealTrial(from string, index, sequence uint64, trial int, plaintext []byte) ([]byte, error) {
-	mode, packed, err := packMessageDetached(plaintext, c.compressionDictionary())
-	if err != nil {
-		return nil, fmt.Errorf("pack chained message: %w", err)
+// pack chooses the smallest packing of plaintext: the static packers, or the
+// language model when it can compress and does better.
+func (c *ConversationChain) pack(ctx context.Context, plaintext []byte) (byte, []byte, error) {
+	if memo := c.lastPack; memo.valid && memo.records == len(c.records) && memo.plaintext == string(plaintext) {
+		return memo.mode, append([]byte(nil), memo.body...), nil
 	}
-	return sealSIV(c.key, c.trialModeAAD(from, index, sequence, trial, mode), packed)
+	mode, body, err := packMessageDetached(plaintext, c.compressionDictionary())
+	if err != nil {
+		return 0, nil, fmt.Errorf("pack chained message: %w", err)
+	}
+	// A body of two bytes or less is a common phrase or close to it, which
+	// the model cannot beat; skip the model pass.
+	if len(body) > 2 {
+		compressor, err := c.modelCompressor(ctx)
+		if err != nil {
+			return 0, nil, err
+		}
+		if compressor != nil {
+			compressed, ok, err := compressor.compress(ctx, plaintext)
+			if err != nil {
+				return 0, nil, fmt.Errorf("compress message with the model: %w", err)
+			}
+			if ok && len(compressed) < len(body) {
+				mode, body = messageModel, compressed
+			}
+		}
+	}
+	c.lastPack = packResult{plaintext: string(plaintext), records: len(c.records), mode: mode, body: append([]byte(nil), body...), valid: true}
+	return mode, body, nil
 }
 
-func (c *ConversationChain) open(from string, index, sequence uint64, sealed []byte) ([]byte, error) {
-	return c.openTrials(from, index, sequence, sealed, 1)
+func (c *ConversationChain) modelCompressor(ctx context.Context) (*modelCompressor, error) {
+	if !c.compressorReady {
+		compressor, err := newModelCompressor(ctx, c.model, c.baseConfig.CompressionPrompt, c.baseConfig.CompressionEnd)
+		if err != nil {
+			return nil, err
+		}
+		c.compressor, c.compressorReady = compressor, true
+	}
+	return c.compressor, nil
 }
 
-func (c *ConversationChain) openTrials(from string, index, sequence uint64, sealed []byte, trials int) ([]byte, error) {
-	var packed []byte
-	var err error
+func (c *ConversationChain) unpack(ctx context.Context, mode byte, body []byte) ([]byte, error) {
+	if mode != messageModel {
+		return unpackMessageWithDictionary(append([]byte{mode}, body...), c.compressionDictionary())
+	}
+	compressor, err := c.modelCompressor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if compressor == nil {
+		return nil, errors.New("message was compressed with a language model this configuration cannot use")
+	}
+	return compressor.decompress(ctx, body)
+}
+
+func (c *ConversationChain) sealTrial(from string, index, sequence uint64, trial int, mode byte, body []byte) ([]byte, error) {
+	return sealSIVTag(c.key, c.trialModeAAD(from, index, sequence, trial, mode), body, chainTagSize)
+}
+
+func (c *ConversationChain) openTrials(ctx context.Context, from string, index, sequence uint64, sealed []byte, trials int) ([]byte, error) {
 	for trial := 0; trial < trials; trial++ {
 		for _, mode := range packingModes() {
-			var body []byte
-			body, err = openSIV(c.key, c.trialModeAAD(from, index, sequence, trial, mode), sealed)
-			if err == nil {
-				packed = append([]byte{mode}, body...)
-				break
+			body, err := openSIVTag(c.key, c.trialModeAAD(from, index, sequence, trial, mode), sealed, chainTagSize)
+			if err != nil {
+				continue
 			}
-		}
-		if packed != nil {
-			break
-		}
-	}
-	if err != nil {
-		// Decode records made by the inline-packing-mode SIV format.
-		for trial := 0; trial < trials; trial++ {
-			packed, err = openSIV(c.key, c.trialAAD(from, index, sequence, trial), sealed)
-			if err == nil {
-				break
+			plaintext, err := c.unpack(ctx, mode, body)
+			if err != nil {
+				return nil, fmt.Errorf("unpack chained message: %w", err)
 			}
+			return plaintext, nil
 		}
 	}
-	if err != nil {
-		// Decode records created by the former nonce-bearing AES-GCM format.
-		aead, legacyErr := newAEAD(c.key)
-		if legacyErr != nil || len(sealed) < aead.NonceSize()+aead.Overhead() {
-			return nil, errors.New("chained carrier authentication failed")
-		}
-		packed, legacyErr = aead.Open(nil, sealed[:aead.NonceSize()], sealed[aead.NonceSize():], c.aad(from, index, sequence))
-		if legacyErr != nil {
-			return nil, errors.New("chained carrier authentication failed")
-		}
-	}
-	plaintext, err := unpackMessageWithDictionary(packed, c.compressionDictionary())
-	if err != nil {
-		return nil, fmt.Errorf("unpack chained message: %w", err)
-	}
-	return plaintext, nil
+	return nil, errors.New("chained carrier authentication failed")
 }
 
 const maxConversationDictionary = 32 << 10
@@ -482,38 +585,73 @@ func validateSender(from string) error {
 	return nil
 }
 
-// humanWrittenCarrier is deliberately conservative and deterministic. It
-// rejects conspicuous generation failures while leaving grammar decisions to
-// the language model. Selection among passing trials is then purely by visible
-// character count.
-func humanWrittenCarrier(text string) bool {
+// humanWrittenCarrier applies the human-writing checks to a single-bubble
+// carrier with the historical limit of four questions.
+func humanWrittenCarrier(text string) bool { return carrierRejection(text, 4, false) == "" }
+
+// carrierRejection is deliberately conservative and deterministic. It rejects
+// conspicuous generation failures while leaving grammar decisions to the
+// language model, and names the rule a carrier broke ("" when it passes).
+// With bubbles, each "\n"-separated bubble is checked on its own, except that
+// the question limit and the three-word minimum cover the whole carrier.
+// Selection among passing trials is then by length within a naturalness band.
+func carrierRejection(text string, maxQuestions int, bubbles bool) string {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || !endsSentence(trimmed) || strings.Count(trimmed, "?") > 4 {
-		return false
+	if trimmed == "" {
+		return "empty carrier"
 	}
-	if strings.ContainsAny(trimmed, "\r\n\t") || strings.Contains(trimmed, "  ") {
-		return false
+	parts := []string{trimmed}
+	if bubbles {
+		parts = strings.Split(trimmed, "\n")
 	}
-	words := strings.Fields(strings.ToLower(trimmed))
-	if len(words) < 3 {
-		return false
+	label := func(i int) string {
+		if len(parts) == 1 {
+			return ""
+		}
+		return fmt.Sprintf("bubble %d ", i+1)
 	}
-	normalized := make([]string, len(words))
-	for i, word := range words {
-		normalized[i] = strings.Trim(word, ".,!?;:'\"")
-		if i > 0 && normalized[i] != "" && normalized[i] == normalized[i-1] {
-			return false
+	for i, part := range parts {
+		if !endsSentence(part) {
+			return label(i) + "does not end with a full sentence"
 		}
 	}
-	seen := make(map[string]struct{}, len(words))
-	for i := 0; i+3 < len(normalized); i++ {
-		gram := strings.Join(normalized[i:i+4], " ")
-		if _, duplicate := seen[gram]; duplicate {
-			return false
-		}
-		seen[gram] = struct{}{}
+	limit := maxQuestions
+	if limit < 0 {
+		limit = 4
 	}
-	return true
+	if questions := strings.Count(trimmed, "?"); questions > limit {
+		return fmt.Sprintf("%d questions, limit %d", questions, limit)
+	}
+	for i, part := range parts {
+		if strings.ContainsAny(part, "\r\n\t") {
+			return label(i) + "contains a line break or tab"
+		}
+		if strings.Contains(part, "  ") {
+			return label(i) + "contains a double space"
+		}
+	}
+	if len(strings.Fields(trimmed)) < 3 {
+		return "fewer than three words"
+	}
+	for i, part := range parts {
+		words := strings.Fields(strings.ToLower(part))
+		normalized := make([]string, len(words))
+		for j, word := range words {
+			normalized[j] = strings.Trim(word, ".,!?;:'\"")
+			if j > 0 && normalized[j] != "" && normalized[j] == normalized[j-1] {
+				return label(i) + fmt.Sprintf("repeats the word %q", normalized[j])
+			}
+		}
+		seen := make(map[string]struct{}, len(words))
+		for j := 0; j+3 < len(normalized); j++ {
+			gram := strings.Join(normalized[j:j+4], " ")
+			if _, duplicate := seen[gram]; duplicate {
+				return label(i) + fmt.Sprintf("repeats the phrase %q", gram)
+			}
+			seen[gram] = struct{}{}
+		}
+	}
+	return ""
 }
 
 func semanticHumanWritten(ctx context.Context, model LanguageModel, text string) (bool, float64, error) {

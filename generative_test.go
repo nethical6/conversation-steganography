@@ -286,7 +286,7 @@ func TestStrictStyleFiltersBeforeCoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidates, err := codec.candidates(context.Background(), []int{1}, nil)
+	candidates, err := codec.candidates(context.Background(), newCarrierState([]int{1}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,5 +297,80 @@ func TestStrictStyleFiltersBeforeCoding(t *testing.T) {
 		if candidate.Text != " normal" {
 			t.Fatalf("banned candidate survived: %#v", candidate)
 		}
+	}
+}
+
+// questionModel tokenizes each character of "abcdefg?" as its own token and
+// always ranks "?" first, the way an instruction-tuned model keeps handing the
+// turn back with another question when it is not allowed to stop.
+type questionModel struct{}
+
+const questionVocabulary = "abcdefg?"
+
+func (questionModel) Fingerprint() string { return "question-v1" }
+func (questionModel) Tokenize(_ context.Context, text string) ([]int, error) {
+	ids := make([]int, 0, len(text))
+	for _, r := range text {
+		id := strings.IndexRune(questionVocabulary, r)
+		if id < 0 {
+			id = 1000 + int(r)
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+func (questionModel) Detokenize(_ context.Context, ids []int) (string, error) {
+	var b strings.Builder
+	for _, id := range ids {
+		b.WriteByte(questionVocabulary[id])
+	}
+	return b.String(), nil
+}
+func (questionModel) Next(_ context.Context, tokens []int, n int) ([]TokenCandidate, error) {
+	order := []int{7}
+	for i := 0; i < 7; i++ {
+		order = append(order, (len(tokens)+i)%7)
+	}
+	out := make([]TokenCandidate, n)
+	for i := range out {
+		out[i] = TokenCandidate{ID: order[i], LogProb: float64(n - i), Text: string(questionVocabulary[order[i]])}
+	}
+	return out, nil
+}
+
+func TestQuestionBudgetIsEnforcedDuringGeneration(t *testing.T) {
+	ctx := context.Background()
+	for _, limit := range []int{0, 1, 3} {
+		codec, err := NewGenerativeCodec(questionModel{}, GenerativeConfig{Prompt: "P", TopN: 4, Coding: "arithmetic", CandidatePool: 2, MaxQuestions: limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []byte("a payload long enough to need many tokens")
+		text, err := codec.Encode(ctx, want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed := limit
+		if allowed == 0 {
+			allowed = defaultMaxQuestions
+		}
+		if got := strings.Count(text, "?"); got != allowed {
+			t.Fatalf("limit %d: carrier has %d questions; want exactly %d (the model always prefers one): %q", limit, got, allowed, text)
+		}
+		got, err := codec.Decode(ctx, text)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("limit %d: got %q, %v", limit, got, err)
+		}
+	}
+	unlimited, err := NewGenerativeCodec(questionModel{}, GenerativeConfig{Prompt: "P", TopN: 4, Coding: "arithmetic", MaxQuestions: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := unlimited.Encode(ctx, []byte("a payload long enough to need many tokens"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(text, "?") <= defaultMaxQuestions {
+		t.Fatalf("negative max-questions still capped questions: %q", text)
 	}
 }

@@ -16,7 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	conversationstenography "conversationstenography"
+	conversationstenography "github.com/nethical6/conversation-steganography"
 )
 
 // runChain implements the "chain-send", "chain-receive", "chain-show",
@@ -30,10 +30,12 @@ type persistedChainState struct {
 	Decrypted    map[string]string                     `json:"decrypted,omitempty"`
 }
 
-const chainStateVersion = 2
+const chainStateVersion = 3
+
+var errWrongPhrase = errors.New("cannot decrypt conversation state: wrong phrase, key, or conversation")
 
 func runChain(mode string, args []string, in io.Reader, out, errOut io.Writer) error {
-	local, err := loadLocalGenerativeConfig(resolveSupportFile("conversation-stenography.local.json"))
+	local, err := loadLocalGenerativeConfig(configPath())
 	if err != nil {
 		return err
 	}
@@ -48,10 +50,7 @@ func runChain(mode string, args []string, in io.Reader, out, errOut io.Writer) e
 	from := fs.String("from", "", "sender name (chain-send only)")
 	me := fs.String("me", "", "your participant name (chat mode)")
 	showFormat := fs.String("format", "jsonl", "chain-show format: jsonl or table")
-	modelName := fs.String("model", envOr("CONVERSATION_STENOGRAPHY_MODEL", local.Model), "Hugging Face model name or local directory")
-	revision := fs.String("revision", envOr("CONVERSATION_STENOGRAPHY_REVISION", defaultString(local.Revision, "main")), "pinned model revision")
-	python := fs.String("python", envOr("CONVERSATION_STENOGRAPHY_PYTHON", defaultString(local.Python, "python3")), "Python interpreter")
-	runtimeName := fs.String("runtime", envOr("CONVERSATION_STENOGRAPHY_RUNTIME", defaultString(local.Runtime, "transformers")), "transformers or mlx")
+	settings := addModelFlags(fs, local)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -70,37 +69,37 @@ func runChain(mode string, args []string, in io.Reader, out, errOut io.Writer) e
 			}
 		}
 	}
+	if (mode == "chain-send" || mode == "chain-chat" || mode == "chat") && strings.TrimSpace(*from) == "" {
+		return errors.New("-from is required for chain-send and chain-chat")
+	}
+	if mode != "chain-show" && settings.Model == "" {
+		return errors.New("no model is configured: run 'conversation-stenography setup' first (or pass -model)")
+	}
 	if directory := filepath.Dir(*statePath); directory != "." {
 		if err := os.MkdirAll(directory, 0700); err != nil {
 			return fmt.Errorf("create state directory: %w", err)
 		}
 	}
-	key, err := conversationKey(*conversation, mode == "chat", errOut)
-	if err != nil {
-		return err
-	}
-	state, err := loadChainState(*statePath, *conversation, key)
-	if err != nil {
-		return err
+	var key []byte
+	var state persistedChainState
+	if mode == "chat" {
+		key, state, err = unlockConversation(*conversation, *statePath, out, errOut)
+		if err != nil {
+			return err
+		}
+		if err := rememberConversation(*conversation, *me); err != nil {
+			fmt.Fprintln(errOut, "  ⚠ Could not save this conversation to the recent list:", err)
+		}
+	} else {
+		if key, err = conversationKey(*conversation, false, errOut); err != nil {
+			return err
+		}
+		if state, err = loadChainState(*statePath, *conversation, key); err != nil {
+			return err
+		}
 	}
 	if mode == "chain-show" {
 		return showChainState(out, state, *showFormat)
-	}
-	if (mode == "chain-send" || mode == "chain-chat" || mode == "chat") && strings.TrimSpace(*from) == "" {
-		return errors.New("-from is required for chain-send and chain-chat")
-	}
-	if *modelName == "" {
-		return errors.New("-model is required (or set CONVERSATION_STENOGRAPHY_MODEL, or run 'conversation-stenography setup')")
-	}
-	backendPath := resolveSupportFile("python/hf_model.py")
-	modelArgs := []string{"--model", *modelName, "--revision", *revision}
-	switch *runtimeName {
-	case "mlx":
-		backendPath = resolveSupportFile("python/mlx_model.py")
-	case "transformers":
-		modelArgs = append(modelArgs, "--device", "cpu", "--dtype", "float32")
-	default:
-		return fmt.Errorf("unknown runtime %q", *runtimeName)
 	}
 	ctx := context.Background()
 
@@ -108,17 +107,12 @@ func runChain(mode string, args []string, in io.Reader, out, errOut io.Writer) e
 		fmt.Fprintln(out, "  ⏳ Loading model... (this may take a moment)")
 	}
 
-	model, err := conversationstenography.NewProcessModel(ctx, *python, append([]string{backendPath}, modelArgs...)...)
+	model, err := settings.start(ctx)
 	if err != nil {
 		return err
 	}
 	defer model.Close()
-	cfg := conversationstenography.GenerativeConfig{Prompt: local.Prompt, TopN: local.TopN, Coding: local.Coding,
-		Temperature: local.Temperature, FinishTokens: local.FinishTokens, ChainSystem: local.ChainSystem,
-		StrictStyle: local.StrictStyle, CandidatePool: local.CandidatePool, RefreshSentences: local.RefreshSentences,
-		CarrierTrials: local.CarrierTrials, NaturalnessSlack: local.NaturalnessSlack, SemanticJudge: local.SemanticJudge,
-		SemanticThreshold: local.SemanticThreshold, LengthBias: local.LengthBias}
-	chain, err := conversationstenography.NewConversationChain(model, key, state.Conversation, cfg)
+	chain, err := conversationstenography.NewConversationChain(model, key, state.Conversation, chainConfig(local))
 	if err != nil {
 		return err
 	}
@@ -126,7 +120,9 @@ func runChain(mode string, args []string, in io.Reader, out, errOut io.Writer) e
 		return fmt.Errorf("restore chain state: %w", err)
 	}
 	if mode == "chain-chat" || mode == "chat" {
-		return interactiveChain(ctx, in, out, errOut, chain, &state, *statePath, *from, mode == "chat", key)
+		session := chatSession{chain: chain, state: &state, statePath: *statePath, stateKey: key,
+			me: *from, platformMode: mode == "chat", setupCode: setupCode(settings.apply(local))}
+		return session.run(ctx, in, out, errOut)
 	}
 	data, err := io.ReadAll(in)
 	if err != nil {
@@ -195,7 +191,7 @@ func loadChainState(path, conversation string, key []byte) (persistedChainState,
 		}
 		b, err = aead.Open(nil, nonce, body, []byte("decalgo-state-v1\x00"+conversation))
 		if err != nil {
-			return state, errors.New("cannot decrypt conversation state: wrong phrase, key, or conversation")
+			return state, errWrongPhrase
 		}
 	}
 	if err := json.Unmarshal(b, &state); err != nil {

@@ -1,6 +1,5 @@
-
 {
-  "_comment": "Generate conversation-stenography.local.json automatically by running: ./conversation-stenography setup",
+  "_comment": "conversation-stenography setup writes this file to ~/.conversation-stenography/config.json for you",
   "runtime": "transformers",
   "python": "python3",
   "model": "openai-community/gpt2",
@@ -21,5 +20,8 @@
   "naturalness_slack": 0.35,
   "semantic_judge": false,
   "semantic_threshold": -6,
-  "length_bias": 0.1
+  "length_bias": 0.1,
+  "max_questions": 2,
+  "max_bubble_chars": 320,
+  "history_messages": 3
 }

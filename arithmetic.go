@@ -34,9 +34,16 @@ func makeFrequencies(candidates []TokenCandidate, temperature, lengthBias float6
 		}
 		sum += weights[i]
 	}
-	available := arithmeticTotal - uint64(len(candidates))
-	counts := make([]uint64, len(candidates))
-	fraction := make([]float64, len(candidates))
+	return quantizeWeights(weights, sum), nil
+}
+
+// quantizeWeights turns weights summing to sum into an arithmeticTotal
+// frequency table by largest remainder. Every symbol keeps at least one count.
+// Callers guarantee 2 <= len(weights) < arithmeticTotal and a positive sum.
+func quantizeWeights(weights []float64, sum float64) frequencyTable {
+	available := arithmeticTotal - uint64(len(weights))
+	counts := make([]uint64, len(weights))
+	fraction := make([]float64, len(weights))
 	used := uint64(0)
 	for i, weight := range weights {
 		exact := weight / sum * float64(available)
@@ -45,7 +52,7 @@ func makeFrequencies(candidates []TokenCandidate, temperature, lengthBias float6
 		fraction[i] = exact - float64(base)
 		used += counts[i]
 	}
-	order := make([]int, len(candidates))
+	order := make([]int, len(weights))
 	for i := range order {
 		order[i] = i
 	}
@@ -63,7 +70,7 @@ func makeFrequencies(candidates []TokenCandidate, temperature, lengthBias float6
 	for i, count := range counts {
 		cumulative[i+1] = cumulative[i] + count
 	}
-	return frequencyTable{cumulative: cumulative}, nil
+	return frequencyTable{cumulative: cumulative}
 }
 
 type arithmeticDecoder struct {
@@ -136,6 +143,19 @@ func (e *arithmeticEncoder) symbol(symbol int, f frequencyTable) {
 		e.high = ((e.high << 1) | 1) & 0xffffffff
 	}
 }
+
+// finish emits the bits that pin down the final interval: one bit, its
+// pending opposites and one more. Whatever bits follow, including the zeros a
+// decoder reads past the end of the data, decode to the same symbols.
+func (e *arithmeticEncoder) finish() {
+	e.pending++
+	if e.low < arithmeticQuarter {
+		e.output(0)
+	} else {
+		e.output(1)
+	}
+}
+
 func (e *arithmeticEncoder) output(bit int) {
 	e.emit(bit)
 	for e.pending > 0 {
