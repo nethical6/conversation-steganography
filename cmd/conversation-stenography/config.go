@@ -244,7 +244,8 @@ func (m modelSettings) start(ctx context.Context) (*conversationstenography.Proc
 // models sit under a path that includes the user's home folder, so the
 // Hugging Face repository stands in for it.
 func modelIdentity(local localGenerativeConfig) string {
-	model := filepath.ToSlash(local.Model)
+	// Backslashes too, so a Windows path reads the same on any system.
+	model := strings.ReplaceAll(filepath.ToSlash(local.Model), "\\", "/")
 	if i := strings.LastIndex(model, "/models--"); i >= 0 {
 		repo := model[i+len("/models--"):]
 		if j := strings.Index(repo, "/"); j >= 0 {

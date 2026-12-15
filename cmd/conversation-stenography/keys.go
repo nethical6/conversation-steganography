@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"os"
 	"strings"
 
 	conversationstenography "github.com/nethical6/conversation-steganography"
@@ -64,14 +63,17 @@ func conversationKey(conversation string, allowPrompt bool, errOut io.Writer) ([
 var readSecret = readTerminalSecret
 
 func readTerminalSecret(prompt string) (string, error) {
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	in, out, err := openTerminal()
 	if err != nil {
 		return "", errors.New("cannot prompt for the secret phrase; set CONVERSATION_STENOGRAPHY_SECRET")
 	}
-	defer tty.Close()
-	fmt.Fprint(tty, prompt)
-	secret, err := term.ReadPassword(int(tty.Fd()))
-	fmt.Fprintln(tty)
+	defer in.Close()
+	if out != in {
+		defer out.Close()
+	}
+	fmt.Fprint(out, prompt)
+	secret, err := term.ReadPassword(int(in.Fd()))
+	fmt.Fprintln(out)
 	if err != nil {
 		return "", fmt.Errorf("read secret phrase: %w", err)
 	}

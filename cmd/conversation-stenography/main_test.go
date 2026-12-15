@@ -8,11 +8,20 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
 	conversationstenography "github.com/nethical6/conversation-steganography"
 )
+
+// setHome points the user's home folder at dir: HOME on Unix, USERPROFILE on
+// Windows.
+func setHome(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+}
 
 type simulationTestModel struct{}
 
@@ -135,7 +144,7 @@ func TestLegacyEnvironmentVariableFallback(t *testing.T) {
 
 func TestDefaultConversationStorageAndListing(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setHome(t, home)
 	path, err := defaultConversationState("Family Chat", "Alex")
 	if err != nil {
 		t.Fatal(err)
@@ -185,6 +194,9 @@ func TestDefaultRunWithoutConfig(t *testing.T) {
 }
 
 func TestDownloadModelIgnoresUnmarkedOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stands in for Python with a shell script")
+	}
 	dir := t.TempDir()
 	modelDir := filepath.Join(dir, "models--example--model", "snapshots", "abc123")
 	if err := os.MkdirAll(modelDir, 0700); err != nil {
@@ -234,7 +246,7 @@ func TestSaveLocalGenerativeConfigCreatesParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatalf("config mode = %o", info.Mode().Perm())
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"strconv"
 	"testing"
 )
@@ -124,4 +125,20 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+func TestProcessModelTalksUTF8ToPython(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stands in for Python with a shell script")
+	}
+	// The stand-in reports the encoding Python would use as its fingerprint.
+	script := `read line; printf '{"ok":true,"fingerprint":"%s","vocab_size":1}\n' "$PYTHONIOENCODING"`
+	model, err := NewProcessModel(context.Background(), "/bin/sh", "-c", script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer model.Close()
+	if got := model.Fingerprint(); got != "utf-8" {
+		t.Fatalf("PYTHONIOENCODING=%q", got)
+	}
 }

@@ -105,7 +105,7 @@ func TestSavedConversationRetriesWrongPhrase(t *testing.T) {
 }
 
 func TestRecentConversations(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setHome(t, t.TempDir())
 	if got := recentConversations(); len(got) != 0 {
 		t.Fatalf("fresh home has %v", got)
 	}

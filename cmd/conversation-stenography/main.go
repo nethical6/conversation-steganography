@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 )
@@ -27,9 +28,10 @@ Usage:
   conversation-stenography setup              Choose a model and install it
   conversation-stenography doctor             Check the setup and show your setup code
   conversation-stenography conversations      List saved conversations
+  conversation-stenography version            Show which version this is
 
 Setup without questions (tell your friend the same -model):
-  conversation-stenography setup -model llama-3b -yes
+  conversation-stenography setup -model {{default}} -yes
   Models: {{models}}
 
 Advanced:
@@ -39,10 +41,24 @@ Advanced:
   conversation-stenography chain-show    [-state FILE]
   conversation-stenography chain-chat    -as NAME [-state FILE]
 
-Everything the tool creates lives in ~/.conversation-stenography.
-Type /quit or press Ctrl-D to leave any interactive mode.`
+Everything the tool creates lives in {{data}}.
+Type /quit to leave any interactive mode.`
+
+// version is set by release builds; go install reports the module version.
+var version = "dev"
+
+func programVersion() string {
+	if version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
+}
 
 func main() {
+	enableTerminalEscapes()
 	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -56,7 +72,15 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 
 	mode := args[0]
 	if mode == "help" || mode == "-h" || mode == "--help" {
-		fmt.Fprintln(out, strings.Replace(usage, "{{models}}", modelIDs(), 1))
+		data, err := dataDir()
+		if err != nil {
+			data = "~/.conversation-stenography"
+		}
+		fmt.Fprintln(out, strings.NewReplacer("{{models}}", modelIDs(), "{{data}}", data, "{{default}}", modelsForThisMachine()[0].ID).Replace(usage))
+		return nil
+	}
+	if mode == "version" || mode == "--version" || mode == "-v" {
+		fmt.Fprintln(out, "conversation-stenography", programVersion())
 		return nil
 	}
 

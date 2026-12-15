@@ -32,15 +32,29 @@ personal note:  I’m 18, and I’m definitely not the first person to explore t
 
 ### 1. Install
 
-You need [Go 1.22+](https://go.dev/dl/) to build and Python 3.9+ to run the model.
+It runs on macOS, Windows and Linux. You need Python 3.9+ for the model (see [Installing Python](#installing-python)); setup handles everything else.
+
+**macOS or Linux:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nethical6/conversation-steganography/main/install.sh | sh
+```
+
+**Windows** (in PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/nethical6/conversation-steganography/main/install.ps1 | iex
+```
+
+Both download the program for your system from the latest [release](https://github.com/nethical6/conversation-steganography/releases) and check its checksum. On macOS and Linux it goes to `~/.local/bin`, and the script tells you if that folder isn't on your `PATH` yet. On Windows it goes to `%LOCALAPPDATA%\Programs\conversation-stenography`, which the script adds to your `PATH`. The program is a single file with the Python model code built in, so you can run it from any folder.
+
+**With Go 1.22+** instead:
 
 ```sh
 go install github.com/nethical6/conversation-steganography/cmd/conversation-stenography@latest
 ```
 
-This puts `conversation-stenography` in `~/go/bin` (add that folder to your `PATH` if your shell can't find it). The program is a single file with the Python model code built in, so you can run it from any folder.
-
-Or build from a clone:
+This puts it in `~/go/bin` (`%USERPROFILE%\go\bin` on Windows); add that folder to your `PATH` if your shell can't find it. Or build from a clone:
 
 ```sh
 git clone https://github.com/nethical6/conversation-steganography.git
@@ -60,12 +74,16 @@ Press Enter at each step to take the recommended choice:
 2. **Python environment.** Setup finds Python, creates a private environment in `~/.conversation-stenography/venv` and installs the packages the model needs. It never changes your system Python or another project's environment.
 3. **Download the model.** Files you already downloaded are reused.
 
+> [!IMPORTANT]
+> The MLX models need a Mac with Apple Silicon. If either of you is on Windows, Linux or an Intel Mac, you both pick **`llama-1b-cpu`**, which runs on any system. It is the default there.
+
 At the end you get a **setup code** such as `139B-7A0E`. Your friend runs setup with the same model, and should see the same code. If the codes differ, you can't read each other's messages.
 
 To skip the questions, which is also the easiest thing to send your friend:
 
 ```sh
-conversation-stenography setup -model llama-3b -yes
+conversation-stenography setup -model llama-3b -yes       # both on Apple Silicon Macs
+conversation-stenography setup -model llama-1b-cpu -yes   # anyone on Windows or Linux
 ```
 
 Running `conversation-stenography` with no arguments starts setup the first time, too.
@@ -301,21 +319,46 @@ The setup wizard offers these models:
 | **Llama 3.2 3B (4-bit)** | `llama-3b` | ~2 GB | MLX | Apple Silicon Macs (recommended) |
 | **Llama 3.2 1B (4-bit)** | `llama-1b` | ~1 GB | MLX | Apple Silicon (lightweight) |
 | **Llama 3.1 8B (4-bit)** | `llama-8b` | ~5 GB | MLX | Apple Silicon (best quality) |
-| **GPT-2** | `gpt2` | ~500 MB | Transformers | Any system |
-| **GPT-2 Medium** | `gpt2-medium` | ~1.5 GB | Transformers | Any system (better quality) |
+| **Llama 3.2 1B** | `llama-1b-cpu` | ~2.5 GB | PyTorch (CPU) | Windows, Linux, Intel Macs, and pairs on different systems |
+| **GPT-2** | `gpt2` | ~550 MB | PyTorch (CPU) | Any system; small, but the text is often odd and messages with accents or emoji may fail |
+| **GPT-2 Medium** | `gpt2-medium` | ~1.5 GB | PyTorch (CPU) | Any system (better than GPT-2, same limits) |
 
-### Prerequisites
+### Installing Python
 
-- **Go 1.22+** (to build)
-- **Python 3.9+** (setup prefers 3.12, then 3.11, 3.13 and 3.10, which PyTorch and MLX publish packages for; pass `-python PATH` to choose)
+Setup finds Python 3.9 or newer by itself, preferring 3.12, then 3.11, 3.13 and 3.10, which PyTorch and MLX publish packages for. To use a particular one, pass `-python PATH`.
 
-Setup installs `mlx-lm` (Apple Silicon) or `torch + transformers` (other systems),
-plus `huggingface-hub`, into its own environment. You do not need to install the
-`hf` command separately.
+| System | How to get Python |
+|---|---|
+| macOS | `brew install python@3.12`, or the installer from [python.org](https://www.python.org/downloads/) |
+| Windows | `winget install Python.Python.3.12`, or the installer from [python.org](https://www.python.org/downloads/). Setup finds it through the `py` launcher, so you don't need to add it to `PATH` |
+| Debian, Ubuntu | `sudo apt install python3 python3-venv` |
+| Fedora | `sudo dnf install python3` |
+
+Setup installs `mlx-lm` (Apple Silicon) or `torch + transformers` (everything else),
+plus `huggingface-hub`, into its own environment. On Linux it installs the CPU-only
+build of PyTorch, which is a few hundred MB instead of several GB of CUDA libraries
+the model would never use. You do not need to install the `hf` command separately.
+
+### Clipboard
+
+`/copy` and `/clip` use the system clipboard:
+
+| System | Tool |
+|---|---|
+| macOS | `pbcopy` and `pbpaste`, built in |
+| Windows | PowerShell, built in |
+| Linux | `wl-clipboard` on Wayland, or `xclip` or `xsel` on X11 (`sudo apt install wl-clipboard xclip`) |
+| WSL | The Windows clipboard, through PowerShell |
+
+Without one of these you can still select and copy the bubbles by hand.
+
+### Windows terminal
+
+Use [Windows Terminal](https://aka.ms/terminal), which comes with Windows 11. The older console window shows the emoji and box drawing as blank squares.
 
 ## Where things are stored
 
-Everything the tool creates is in `~/.conversation-stenography`:
+Everything the tool creates is in `~/.conversation-stenography` (`%USERPROFILE%\.conversation-stenography` on Windows):
 
 | Path | What it is |
 |---|---|
@@ -325,7 +368,7 @@ Everything the tool creates is in `~/.conversation-stenography`:
 | `conversations/` | Conversation state, encrypted with your phrase |
 | `recent.json` | Names of recent conversations, for the resume menu |
 
-Models are kept in the Hugging Face cache (`~/.cache/huggingface`). To uninstall, delete
+Models are kept in the Hugging Face cache (`~/.cache/huggingface`, or `%USERPROFILE%\.cache\huggingface` on Windows). To uninstall, delete
 `~/.conversation-stenography`, the program and, if you like, the model from that cache.
 
 ## Environment Variables
@@ -390,6 +433,7 @@ conversation-stenography chain-receive \
 - **Send every bubble, in order.** When the cover text has several bubbles, send each as its own message in the order shown, and paste them all (one per line) when receiving.
 - **Process messages in order.** Both people must paste received messages in the exact order they appear in the messaging app.
 - **Same model required.** Both people must use the same AI model, same version, same settings. Compare setup codes to check. The code covers the model and settings but not Python package versions: if messages stop decoding after one of you updates packages, update both.
+- **Different kinds of computer may not understand each other.** Decoding needs both models to compute exactly the same numbers, down to the last bit. Different processors can round differently, so a Mac and a Windows PC, for example, may disagree even on the same model; this has not been tested across machines yet. Send a short test message first, and if a correctly copied message won't decode, this is the likely cause.
 - **The secret phrase is never stored.** You'll need to re-enter it each time you start Conversation Stenography (or set `CONVERSATION_STENOGRAPHY_SECRET`).
 
 ## Security Model
@@ -417,6 +461,16 @@ go test ./...
 ```
 
 The files in `python/` are built into the program, so rebuild after changing them.
+
+To publish a release, push a version tag. The release workflow tests, builds the
+program for macOS, Linux and Windows (amd64 and arm64), and attaches the files
+and their checksums to a GitHub release, which is where the install scripts
+download from:
+
+```sh
+git tag v1.0.0
+git push origin v1.0.0
+```
 
 ## License
 

@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -47,7 +48,7 @@ func runDoctor(out io.Writer) error {
 
 	pythonOK := validatePython(settings.Python) == nil
 	version := ""
-	if output, err := exec.Command(settings.Python, "--version").CombinedOutput(); err == nil {
+	if output, err := pythonCommand(settings.Python, "--version").CombinedOutput(); err == nil {
 		version = " (" + strings.TrimSpace(string(output)) + ")"
 	}
 	check(pythonOK, "Python", settings.Python+version, rerunSetup)
@@ -71,7 +72,7 @@ func runDoctor(out io.Writer) error {
 		} else {
 			check(true, "Model", modelIdentity(local), "")
 		}
-	case strings.HasPrefix(settings.Model, "/") || strings.HasPrefix(settings.Model, "."):
+	case filepath.IsAbs(settings.Model) || strings.HasPrefix(settings.Model, "."):
 		check(false, "Model", settings.Model+" is missing", rerunSetup)
 	default:
 		check(true, "Model", settings.Model+" (downloaded on first use)", "")
@@ -94,7 +95,7 @@ func runDoctor(out io.Writer) error {
 		fmt.Fprintf(out, "  ✅ %-14s %s\n", "Clipboard", clipboard)
 	} else {
 		fmt.Fprintf(out, "  ⚠️  %-14s none found: /copy will not work, so copy bubbles by hand\n", "Clipboard")
-		fmt.Fprintf(out, "     %-14s → install wl-clipboard, xclip or xsel\n", "")
+		fmt.Fprintf(out, "     %-14s → %s\n", "", clipboardHint())
 	}
 
 	fmt.Fprintln(out)

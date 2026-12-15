@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"sync"
 )
@@ -55,6 +56,9 @@ type modelResponse struct {
 
 func NewProcessModel(ctx context.Context, command string, args ...string) (*ProcessModel, error) {
 	cmd := exec.CommandContext(ctx, command, args...)
+	// Requests carry UTF-8 text. Python on Windows would read its pipes in the
+	// ANSI code page and tokenize different text than its peer.
+	cmd.Env = append(os.Environ(), "PYTHONIOENCODING=utf-8")
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

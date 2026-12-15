@@ -54,6 +54,15 @@ var modelCatalog = []modelChoice{
 		Packages:    "mlx-lm huggingface-hub",
 	},
 	{
+		ID:          "llama-1b-cpu",
+		Name:        "Llama 3.2 1B Instruct (PyTorch) — any system; use this with Windows or Linux",
+		HuggingFace: "unsloth/Llama-3.2-1B-Instruct",
+		Runtime:     "transformers",
+		Description: "Natural chat text on the CPU of any system. ~2.5 GB download, ~6 GB of memory.",
+		MacOnly:     false,
+		Packages:    "torch transformers huggingface-hub",
+	},
+	{
 		ID:          "gpt2",
 		Name:        "GPT-2 (Transformers) — works everywhere, no GPU needed",
 		HuggingFace: "openai-community/gpt2",
@@ -180,6 +189,13 @@ func runSetupWizard(args []string, in io.Reader, out, errOut io.Writer) error {
 		fmt.Fprintln(out, "  Step 1/3: Choose a language model")
 		fmt.Fprintln(out, "  The model writes the innocent-looking text that hides your")
 		fmt.Fprintln(out, "  messages. You and your friend must pick the same one.")
+		if len(available) == len(modelCatalog) {
+			fmt.Fprintln(out, "  Talking to someone on Windows, Linux or an Intel Mac? Both pick")
+			fmt.Fprintln(out, "  llama-1b-cpu: the MLX models only run on Apple Silicon.")
+		} else {
+			fmt.Fprintln(out, "  (The MLX models need an Apple Silicon Mac, so a friend on a Mac")
+			fmt.Fprintln(out, "  must pick the same model as you, such as llama-1b-cpu.)")
+		}
 		fmt.Fprintln(out)
 		for i, m := range available {
 			marker := "  "
@@ -275,7 +291,7 @@ func runSetupWizard(args []string, in io.Reader, out, errOut io.Writer) error {
 	topN := 256
 	// GPT-2 reads at most 1,024 tokens, and its carriers are long.
 	historyMessages := 6
-	if chosen.Runtime == "transformers" {
+	if strings.HasPrefix(chosen.HuggingFace, "openai-community/gpt2") {
 		topN = 8
 		historyMessages = 3
 	}
@@ -340,7 +356,7 @@ func runSetupWizard(args []string, in io.Reader, out, errOut io.Writer) error {
 }
 
 func validatePython(python string) error {
-	cmd := exec.Command(python, "-c", "import sys; print('%d.%d' % sys.version_info[:2]); raise SystemExit(sys.version_info < (3, 9))")
+	cmd := pythonCommand(python, "-c", "import sys; print('%d.%d' % sys.version_info[:2]); raise SystemExit(sys.version_info < (3, 9))")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		detail := strings.TrimSpace(string(output))
@@ -352,30 +368,65 @@ func validatePython(python string) error {
 	return nil
 }
 
-// pythonCandidates are tried in order when setup looks for Python. Versions
-// that PyTorch and MLX publish packages for come first.
-var pythonCandidates = []string{"python3.12", "python3.11", "python3.13", "python3.10", "python3", "python3.9", "python"}
+// pythonCommand runs Python with UTF-8 pipes, so paths and text with
+// characters outside the Windows code page come through intact.
+func pythonCommand(python string, args ...string) *exec.Cmd {
+	cmd := exec.Command(python, args...)
+	cmd.Env = append(os.Environ(), "PYTHONIOENCODING=utf-8")
+	return cmd
+}
 
-// findPython returns the first Python 3.9+ on the PATH.
+// pythonCandidates are the commands setup tries, in order, to find Python.
+// Versions that PyTorch and MLX publish packages for come first. Windows
+// installs the py launcher rather than versioned names; its "python3" may be
+// the Microsoft Store placeholder, which fails the version check.
+func pythonCandidates(goos string) [][]string {
+	versions := []string{"3.12", "3.11", "3.13", "3.10"}
+	var candidates [][]string
+	if goos == "windows" {
+		for _, version := range versions {
+			candidates = append(candidates, []string{"py", "-" + version})
+		}
+		return append(candidates, []string{"py", "-3"}, []string{"python"}, []string{"python3"})
+	}
+	for _, version := range versions {
+		candidates = append(candidates, []string{"python" + version})
+	}
+	return append(candidates, []string{"python3"}, []string{"python3.9"}, []string{"python"})
+}
+
+// findPython returns the path of the first Python 3.9+ it finds. Asking the
+// interpreter for its own path resolves launchers such as py.
 func findPython() (string, error) {
-	for _, name := range pythonCandidates {
-		path, err := exec.LookPath(name)
+	for _, candidate := range pythonCandidates(runtime.GOOS) {
+		path, err := exec.LookPath(candidate[0])
 		if err != nil {
 			continue
 		}
-		if validatePython(path) == nil {
-			return path, nil
+		args := append(append([]string{}, candidate[1:]...), "-c", "import sys; print(sys.executable)")
+		output, err := pythonCommand(path, args...).Output()
+		if err != nil {
+			continue
+		}
+		if executable := strings.TrimSpace(string(output)); executable != "" && validatePython(executable) == nil {
+			return executable, nil
 		}
 	}
-	hint := "install it from https://www.python.org/downloads/"
-	if runtime.GOOS == "darwin" {
-		hint = "install it with 'brew install python@3.12' or from https://www.python.org/downloads/"
+	return "", fmt.Errorf("no Python 3.9 or newer was found: %s, then run setup again (or pass -python PATH)", pythonInstallHint(runtime.GOOS))
+}
+
+func pythonInstallHint(goos string) string {
+	switch goos {
+	case "darwin":
+		return "install it with 'brew install python@3.12' or from https://www.python.org/downloads/"
+	case "windows":
+		return "install it with 'winget install Python.Python.3.12' or from https://www.python.org/downloads/"
 	}
-	return "", fmt.Errorf("no Python 3.9 or newer was found: %s, then run setup again (or pass -python PATH)", hint)
+	return "install it with your package manager, for example 'sudo apt install python3 python3-venv' or 'sudo dnf install python3'"
 }
 
 func inVirtualEnvironment(python string) bool {
-	output, err := exec.Command(python, "-c", "import sys; print(int(sys.prefix != sys.base_prefix))").Output()
+	output, err := pythonCommand(python, "-c", "import sys; print(int(sys.prefix != sys.base_prefix))").Output()
 	return err == nil && strings.TrimSpace(string(output)) == "1"
 }
 
@@ -420,11 +471,14 @@ func pythonEnvironment(requested string, out, errOut io.Writer) (string, error) 
 		return "", fmt.Errorf("create %s: %w", base, err)
 	}
 	// --clear replaces an environment whose Python was removed or upgraded.
-	create := exec.Command(interpreter, "-m", "venv", "--clear", venvDir)
+	create := pythonCommand(interpreter, "-m", "venv", "--clear", venvDir)
 	create.Stdout = out
 	create.Stderr = errOut
 	if err := create.Run(); err != nil {
-		return "", fmt.Errorf("create virtual environment (on Debian or Ubuntu, install the python3-venv package first): %w", err)
+		if runtime.GOOS == "linux" {
+			return "", fmt.Errorf("create virtual environment (on Debian or Ubuntu, install it first: sudo apt install python3-venv): %w", err)
+		}
+		return "", fmt.Errorf("create virtual environment: %w", err)
 	}
 	if err := validatePython(venvPython); err != nil {
 		return "", fmt.Errorf("the new environment at %s does not work: %w", venvDir, err)
@@ -439,7 +493,7 @@ for name in sys.argv[1:]:
     if importlib.util.find_spec(name) is not None:
         print(name)
 `
-	output, err := exec.Command(python, append([]string{"-c", script}, packages...)...).Output()
+	output, err := pythonCommand(python, append([]string{"-c", script}, packages...)...).Output()
 	if err != nil {
 		return nil, append([]string(nil), packages...)
 	}
@@ -492,9 +546,9 @@ func installPackages(python string, packages []string, out, errOut io.Writer) er
 	if len(packages) == 0 {
 		return nil
 	}
-	if err := exec.Command(python, "-m", "pip", "--version").Run(); err != nil {
+	if err := pythonCommand(python, "-m", "pip", "--version").Run(); err != nil {
 		fmt.Fprintln(out, "  pip is not available; trying Python's ensurepip...")
-		bootstrap := exec.Command(python, "-m", "ensurepip", "--upgrade")
+		bootstrap := pythonCommand(python, "-m", "ensurepip", "--upgrade")
 		bootstrap.Stdout = out
 		bootstrap.Stderr = errOut
 		if bootstrapErr := bootstrap.Run(); bootstrapErr != nil {
@@ -502,8 +556,29 @@ func installPackages(python string, packages []string, out, errOut io.Writer) er
 		}
 	}
 
-	args := append([]string{"-m", "pip", "install", "--upgrade"}, packages...)
-	cmd := exec.Command(python, args...)
+	var others []string
+	for _, pkg := range packages {
+		if pkg == "torch" && runtime.GOOS == "linux" {
+			// The model runs on the CPU, and the default Linux package pulls in
+			// several GB of CUDA libraries it would never use.
+			fmt.Fprintln(out, "  Installing the CPU-only build of PyTorch...")
+			if err := pipInstall(python, out, errOut, "--index-url", torchCPUIndex, "torch"); err != nil {
+				return err
+			}
+			continue
+		}
+		others = append(others, pkg)
+	}
+	if len(others) == 0 {
+		return nil
+	}
+	return pipInstall(python, out, errOut, others...)
+}
+
+const torchCPUIndex = "https://download.pytorch.org/whl/cpu"
+
+func pipInstall(python string, out, errOut io.Writer, args ...string) error {
+	cmd := pythonCommand(python, append([]string{"-m", "pip", "install", "--upgrade"}, args...)...)
 	cmd.Stdout = out
 	cmd.Stderr = errOut
 	if err := cmd.Run(); err != nil {
@@ -517,6 +592,9 @@ func installPackages(python string, packages []string, out, errOut io.Writer) er
 
 const downloadPathMarker = "CONVERSATION_STENOGRAPHY_MODEL_PATH="
 
+// modelFilePatterns are the files of a model repository that setup downloads.
+var modelFilePatterns = []string{"*.json", "*.safetensors", "*.txt", "*.model", "*.tiktoken"}
+
 // downloadModel uses the huggingface_hub installed in the selected interpreter.
 // This avoids depending on a console script being on PATH. Only a marked final
 // line is parsed, so progress messages and ANSI color codes can never corrupt
@@ -526,13 +604,16 @@ func downloadModel(python string, m modelChoice, out io.Writer) (modelPath, revi
 	script := `import os, sys
 try:
     from huggingface_hub import snapshot_download
-    path = snapshot_download(repo_id=sys.argv[1])
+    # Only what the model needs: weights, configuration and tokenizer. Some
+    # repositories also carry the weights for other frameworks, which would
+    # make GPT-2 a 5 GB download instead of 550 MB.
+    path = snapshot_download(repo_id=sys.argv[1], allow_patterns=sys.argv[2:])
 except Exception as exc:
     print("Model download failed: " + str(exc), file=sys.stderr)
     raise SystemExit(1)
 print("` + downloadPathMarker + `" + os.path.realpath(path))
 `
-	cmd := exec.Command(python, "-c", script, m.HuggingFace)
+	cmd := pythonCommand(python, append([]string{"-c", script, m.HuggingFace}, modelFilePatterns...)...)
 	cmd.Stderr = out
 	output, err := cmd.Output()
 	if err != nil {
